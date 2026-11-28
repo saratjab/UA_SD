@@ -3,13 +3,14 @@ from __future__ import annotations
 import logging
 import math
 import threading
+import time
 from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-from common.kafka_contract import (ACTIVATION_REQUESTS, OPERATOR_EVENTS,
-                                   MessageValidationError, decode, envelope)
+from common.kafka_contract import (ACTIVATION_REQUESTS, CENTRAL_HEARTBEAT, IRRIGATION_STATUS_REQUEST,
+                                   OPERATOR_EVENTS, MessageValidationError, decode, envelope)
 from common.event_panel import describe, feed
 from common.kafka_transport import KafkaPublisher, KafkaWorker
 
@@ -21,6 +22,25 @@ TRACKED_REQUESTS = 100
 INTERRUPTED_END_REASONS = {"ENGINE_FAULT", "MONITOR_DISCONNECTED", "LEAK_DETECTED", "STATION_BLOCKED",
                            "CENTRAL_RESTART", "LEAK", "DISCONNECTED", "BLOCKED"}
 STOPPED_END_REASONS = {"MANUAL_STOP", "CENTRAL_STOP", "MANUAL"}
+UNRESOLVED_STATUSES = {"SUBMITTED", "AUTHORIZED", "WATERING", "NO_RESULT"}
+# WM_Central publishes a heartbeat every 2 s; three missed ones mean it is down.
+CENTRAL_HEARTBEAT_TIMEOUT_SECONDS = 6.0
+MAX_OUTAGE_HISTORY = 10
+UNABLE_TO_CONNECT = "Unable to connect to WM_Central"
+
+
+class CentralUnavailable(RuntimeError):
+    """WM_Central is not answering, so no new irrigation may be requested."""
+
+
+def _age_seconds(timestamp: Any) -> float | None:
+    try:
+        sent = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if sent.tzinfo is None:
+        sent = sent.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - sent).total_seconds()
 
 
 def _now() -> str:
@@ -47,12 +67,118 @@ class FieldOperator:
         self._station_discoveries: dict[str, tuple[threading.Event, dict[str, Any] | None]] = {}
         self._shown_terminal_request_ids: set[str] = set()
         self._tracked: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self.central_link: dict[str, Any] = {"ok": None, "checked_at": None, "error": None}
+        self.central_link: dict[str, Any] = {"ok": None, "checked_at": None, "error": None,
+                                             "down_since": None, "outages": []}
+        # WM_Central liveness, from its Kafka heartbeat.
+        self.heartbeat_timeout = CENTRAL_HEARTBEAT_TIMEOUT_SECONDS
+        self._created_monotonic = time.monotonic()
+        self._central_up: bool | None = None
+        self._central_last_beat: float | None = None
+        self._central_started_at: str | None = None
+        self._central_down_monotonic: float | None = None
+        self._outages: list[dict[str, Any]] = []
 
     def worker(self, bootstrap: str, consumer: Any | None = None) -> KafkaWorker:
         return KafkaWorker(bootstrap, self._consumer_group_id,
                            [OPERATOR_EVENTS], self.handle_bytes, consumer,
-                           auto_offset_reset="latest")
+                           auto_offset_reset="latest",
+                           group_instance_id=f"{self._consumer_group_id}-instance")
+
+    # ---- WM_Central liveness -------------------------------------------------
+
+    @property
+    def central_available(self) -> bool:
+        """False only once WM_Central is known to be down (unknown counts as up)."""
+        with self._lock:
+            return self._central_up is not False
+
+    def start_central_watchdog(self, stop: threading.Event, interval: float = 1.0) -> threading.Thread:
+        def run() -> None:
+            while not stop.wait(interval):
+                try:
+                    self.check_central_liveness()
+                except Exception:
+                    LOGGER.exception("WM_Central liveness check failed")
+        thread = threading.Thread(target=run, name="wm-fo-central-watchdog", daemon=True)
+        thread.start()
+        return thread
+
+    def check_central_liveness(self, now: float | None = None) -> bool:
+        """Mark WM_Central down when its heartbeat stopped. Returns current state."""
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            reference = self._central_last_beat if self._central_last_beat is not None else self._created_monotonic
+            if self._central_up is False or now - reference <= self.heartbeat_timeout:
+                return self._central_up is not False
+            first_check = self._central_up is None
+            self._central_up = False
+            self._central_down_monotonic = reference if not first_check else now
+            down_since = _now()
+            in_flight = sum(1 for item in self._tracked.values() if item["status"] in UNRESOLVED_STATUSES)
+            self.central_link = {**self.central_link, "ok": False, "checked_at": down_since,
+                                 "error": UNABLE_TO_CONNECT, "down_since": down_since}
+        detail = (f"{UNABLE_TO_CONNECT}: no heartbeat for {self.heartbeat_timeout:g} s. "
+                  + (f"{in_flight} irrigation(s) in progress; their results will be shown when it is back. "
+                     if in_flight else "")
+                  + "New irrigation requests are refused until then")
+        LOGGER.warning(detail)
+        feed().record("LOCAL", "WM_Central", "CENTRAL_UNREACHABLE", detail=detail)
+        print(detail + ".", flush=True)
+        return False
+
+    def _on_central_heartbeat(self, message: dict[str, Any]) -> None:
+        age = _age_seconds(message.get("timestamp"))
+        if age is None or age > self.heartbeat_timeout:
+            return  # an old heartbeat from the backlog proves nothing about now
+        started_at = (message.get("payload") or {}).get("central_started_at")
+        now = time.monotonic()
+        with self._lock:
+            was_down = self._central_up is False
+            restarted = (isinstance(started_at, str) and self._central_started_at is not None
+                         and started_at != self._central_started_at)
+            if isinstance(started_at, str):
+                self._central_started_at = started_at
+            self._central_last_beat = now
+            self._central_up = True
+            outage = None
+            if was_down:
+                duration = now - (self._central_down_monotonic or now)
+                outage = {"started_at": self.central_link.get("down_since"), "ended_at": _now(),
+                          "duration_seconds": round(duration, 1)}
+                self._outages = (self._outages + [outage])[-MAX_OUTAGE_HISTORY:]
+            self.central_link = {"ok": True, "checked_at": _now(), "error": None, "down_since": None,
+                                 "outages": list(reversed(self._outages))}
+        if not (was_down or restarted):
+            return
+        if was_down:
+            detail = f"WM_Central is back after {outage['duration_seconds']:.0f} s; checking requests that were in progress"
+            event = "CENTRAL_REACHABLE"
+        else:
+            detail = "WM_Central was restarted; checking requests that were in progress"
+            event = "CENTRAL_RESTARTED"
+        LOGGER.info(detail)
+        feed().record("LOCAL", "WM_Central", event, detail=detail)
+        print(detail + ".", flush=True)
+        self.resync_unresolved_requests()
+
+    def resync_unresolved_requests(self) -> list[str]:
+        """Ask WM_Central about every request whose final result is still missing."""
+        with self._lock:
+            pending = [(item["request_id"], item["ws_id"]) for item in self._tracked.values()
+                       if item["status"] in UNRESOLVED_STATUSES]
+        asked = []
+        for request_id, ws_id in pending:
+            message = envelope(IRRIGATION_STATUS_REQUEST, {"target_request_id": request_id},
+                               ws_id=ws_id, operator_id=self.operator_id, request_id=str(uuid4()))
+            try:
+                self.publisher.publish(ACTIVATION_REQUESTS, message, key=ws_id)
+            except Exception as exc:
+                LOGGER.warning("Could not ask WM_Central about request %s: %s", request_id, exc)
+                continue
+            feed().record("OUT", "WM_Central", IRRIGATION_STATUS_REQUEST, ws_id=ws_id, request_id=request_id,
+                          detail="what happened while WM_Central was down?")
+            asked.append(request_id)
+        return asked
 
     def request_irrigation(self, ws_id: str, duration_seconds: int | None = None,
                            target_volume_liters: float | None = None,
@@ -64,6 +190,8 @@ class FieldOperator:
             raise ValueError("duration_seconds must be a positive whole number")
         if target_volume_liters is not None and (isinstance(target_volume_liters, bool) or not isinstance(target_volume_liters, (int, float)) or not math.isfinite(target_volume_liters) or target_volume_liters <= 0):
             raise ValueError("target_volume_liters must be positive")
+        if not self.central_available:
+            raise CentralUnavailable(f"{UNABLE_TO_CONNECT}; no new irrigation can be requested until it is back")
         request_id = str(uuid4())
         with self._lock:
             self._pending[request_id] = threading.Event()
@@ -155,10 +283,13 @@ class FieldOperator:
         except MessageValidationError as exc:
             LOGGER.warning("Discarding malformed operator event: %s", exc)
             return True
+        event_type = message["event_type"]
+        if event_type == CENTRAL_HEARTBEAT:
+            self._on_central_heartbeat(message)
+            return True
         if message.get("operator_id") != self.operator_id:
             return True
         request_id = message.get("request_id")
-        event_type = message["event_type"]
         if event_type == "AVAILABLE_STATIONS_RESPONSE":
             if not isinstance(request_id, str):
                 return True
@@ -178,7 +309,9 @@ class FieldOperator:
             is_terminal = isinstance(request_id, str) and event_type in TERMINAL_EVENTS
             if is_terminal and request_id in self._shown_terminal_request_ids:
                 return True
-            recoverable = is_terminal
+            # Terminal results and resync answers are shown even when nobody
+            # is waiting any more (the watcher gave up while Central was down).
+            recoverable = is_terminal or bool((message.get("payload") or {}).get("resync"))
             if waiter is None and not recoverable:
                 return True
             if is_terminal:
@@ -206,7 +339,9 @@ class FieldOperator:
 
     def _central_seen(self, ok: bool, error: str | None = None) -> None:
         with self._lock:
-            self.central_link = {"ok": ok, "checked_at": _now(), "error": error}
+            if ok and self._central_up is False:
+                return  # the heartbeat decides when WM_Central is back
+            self.central_link = {**self.central_link, "ok": ok, "checked_at": _now(), "error": error}
 
     def _track_submitted(self, request_id: str, ws_id: str, duration_seconds: int | None,
                          target_volume_liters: float | None,
@@ -259,8 +394,16 @@ class FieldOperator:
                 status = payload.get("status")
                 if status == "DENIED":
                     item["status"], item["reason"] = "DENIED", payload.get("reason")
-                elif status in {"AUTHORIZED", "WATERING"} and item["status"] == "SUBMITTED":
+                elif status in {"AUTHORIZED", "WATERING"} and item["status"] in {"SUBMITTED", "AUTHORIZED", "NO_RESULT"}:
                     item["status"] = status
+                    if status == "WATERING":
+                        item["started_at"] = item["started_at"] or now
+                elif status == "UNKNOWN":
+                    item["status"], item["reason"] = "NO_RESULT", payload.get("reason") or "NO_RECORD"
+                if isinstance(payload.get("accumulated_volume_liters"), (int, float)):
+                    item["volume_liters"] = payload["accumulated_volume_liters"]
+                if isinstance(payload.get("duration_seconds"), (int, float)):
+                    item["elapsed_seconds"] = payload["duration_seconds"]
             elif event_type in {"IRRIGATION_STARTED", "IRRIGATION_PROGRESS"}:
                 if item["status"] in {"SUBMITTED", "AUTHORIZED"}:
                     item["status"] = "WATERING"
@@ -270,6 +413,8 @@ class FieldOperator:
                 item["status"] = ("INTERRUPTED" if end_reason in INTERRUPTED_END_REASONS else
                                   "STOPPED" if end_reason in STOPPED_END_REASONS else "COMPLETED")
                 item["end_reason"], item["finished_at"] = end_reason, now
+                if payload.get("resync"):
+                    item["recovered"] = True
                 if "target_volume_liters" in payload:
                     item["target_volume_liters"] = payload["target_volume_liters"]
             elif event_type == "COMMAND_REJECTED":

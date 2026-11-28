@@ -19,7 +19,7 @@
     const central = s.central.connected;
 
     const banners = [];
-    if (central === false) banners.push(banner("bad", "Central unreachable", "This Monitor cannot reach WM_Central. It keeps retrying and tells the Engine, which halts irrigation until Central is back."));
+    if (central === false) banners.push(banner("bad", "Unable to connect to WM_Central", "This Monitor lost WM_Central" + (s.central.down_since ? " at " + WM.time(s.central.down_since) : "") + " and keeps retrying every second. A running irrigation continues until it ends; the Engine refuses new waterings until Central is back."));
     if (!engineUp) banners.push(banner("warn", "Engine not connected", "Waiting for WM_WS_E to connect. Central is told the station is faulted while no Engine is supervised."));
     else if (last && !last.ok) banners.push(banner("bad", "Engine reported a fault", (last.fault ? WM.reason(last.fault) + ": " : "") + (last.detail || "health check failed")));
     replace($("#banners"), banners);
@@ -49,8 +49,10 @@
       ["Central address", s.central_address, "mono"],
       ["Station", s.ws_id + (s.location ? " · " + s.location : "")],
       ["Last check", s.central.checked_at ? WM.ago(s.central.checked_at) : "—"],
-      ["Engine told", central === false ? "Central unreachable — halt" : "Central reachable"],
+      ["Session", "#" + (s.central.session || 0)],
+      ["Engine told", central === false ? "Central unreachable — no new starts" : "Central reachable"],
     ]);
+    WM.outages($("#outages"), s.central.outages, central === false ? s.central.down_since : null);
   }
 
   // The Monitor pushes its status after every health check and each event at once.

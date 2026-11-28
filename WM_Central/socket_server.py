@@ -15,6 +15,7 @@ LOGGER = logging.getLogger(__name__)
 
 DEFAULT_REGISTER_TIMEOUT = 10.0
 DEFAULT_SOCKET_WRITE_TIMEOUT = 5.0
+DEFAULT_HEARTBEAT_TIMEOUT = 5.0
 
 
 class MonitorConnection:
@@ -64,11 +65,13 @@ class CentralSocketServer:
         state: StateManager,
         *,
         register_timeout: float = DEFAULT_REGISTER_TIMEOUT,
+        heartbeat_timeout: float = DEFAULT_HEARTBEAT_TIMEOUT,
     ) -> None:
         self._host = host
         self._port = port
         self._state = state
         self._register_timeout = register_timeout
+        self._heartbeat_timeout = heartbeat_timeout
         self._server_sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -152,7 +155,16 @@ class CentralSocketServer:
                 try:
                     message = protocol.receive_message(connection.sock)
                 except socket.timeout:
-                    LOGGER.warning("%s sent nothing within %.1fs; closing", connection, self._register_timeout)
+                    if connection.ws_id is None:
+                        LOGGER.warning("%s sent nothing within %.1fs; closing", connection, self._register_timeout)
+                    else:
+                        # The correction guide: "Disconnected" means Central stopped
+                        # receiving life messages from the Monitor.
+                        LOGGER.warning("No life message from WS %s for %.1fs; marking it Disconnected",
+                                       connection.ws_id, self._heartbeat_timeout)
+                        feed().record("LOCAL", f"WM_WS_M {connection.ws_id}", "MONITOR_SILENT",
+                                      ws_id=connection.ws_id,
+                                      detail=f"no life message for {self._heartbeat_timeout:g} s")
                     break
                 except protocol.ConnectionClosedError:
                     break
@@ -188,6 +200,8 @@ class CentralSocketServer:
 
     def _dispatch(self, connection: MonitorConnection, message: dict[str, Any]) -> bool:
         message_type = message.get("type")
+        if message_type == protocol.WS_HEARTBEAT:
+            return self._handle_heartbeat(connection, message)
         if message_type == protocol.REGISTER_WS:
             return self._handle_register(connection, message)
         if message_type == protocol.WS_E_FAULT:
@@ -227,11 +241,24 @@ class CentralSocketServer:
         feed().record("IN", peer, "REGISTER_WS", ws_id=outcome.ws_id,
                       detail=("enrolled" if outcome.enrolled else "authenticated") + (f" at {location}" if location else ""))
         connection.ws_id = outcome.ws_id
+        # No read timeout until this Monitor sends its first WS_HEARTBEAT, so an
+        # older Monitor without heartbeats is not dropped every few seconds.
         connection.sock.settimeout(None)
         sent = self._send(connection, protocol.register_ack_message(outcome.ws_id))
         if outcome.replaced is not None:
             outcome.replaced.close()
         return sent
+
+    def _handle_heartbeat(self, connection: MonitorConnection, message: dict[str, Any]) -> bool:
+        """Life message from a registered Monitor: answer so it knows Central is alive."""
+        if connection.ws_id is None:
+            self._send(connection, protocol.nack_message("not_registered"))
+            return False
+        if message.get("ws_id") != connection.ws_id:
+            return self._send(connection, protocol.nack_message("ws_id_mismatch"))
+        if connection.sock.gettimeout() is None:
+            connection.sock.settimeout(self._heartbeat_timeout)  # from now on, silence = Disconnected
+        return self._send(connection, protocol.heartbeat_ack_message(connection.ws_id, message.get("sequence")))
 
     def _handle_fault(self, connection: MonitorConnection, message: dict[str, Any]) -> bool:
         if connection.ws_id is None:

@@ -211,6 +211,17 @@ The Engine menu also supports these checks:
 
 Use a known station and active operator. A unique local ID is not automatically authorized by Central.
 
+## Resilience: what happens when a component crashes
+
+| Crash | Detection | What each module shows |
+|---|---|---|
+| WM_WS_M (Monitor) | Central: socket closed, or no `WS_HEARTBEAT` life message for `MONITOR_HEARTBEAT_TIMEOUT` (5 s) → `MONITOR_SILENT` | Central: WS **Disconnected** (grey), running watering ended. Engine: state **Faulty**, no watering accepted, not even manually. |
+| WM_WS_E (Engine) | Monitor: no `HEALTH_OK` within the health timeout | Central: WS **Leak/faulty** (red), FO told. On restart the Engine sends the final summary of what it had watered. |
+| WM_FO | — | The watering continues; when the same operator ID starts again it receives the result. |
+| WM_Central | Monitor: no `HEARTBEAT_ACK` (≤ 2 s). FO: no `CENTRAL_HEARTBEAT` on Kafka for 6 s | Monitor, Engine and FO all show **"Unable to connect to WM_Central"**. Running waterings finish; no new watering is accepted. Every outage stays in the logs and in the "WM_Central outages" cards (`CENTRAL_CONNECTION_LOST` → `CENTRAL_RECONNECTED` with its duration). After the restart, the FO asks Central (`IRRIGATION_STATUS_REQUEST`) about every request still open and shows its final result. |
+
+Central's and the FO's Kafka consumers use static group membership, so a restarted process takes its partitions back immediately and processes the events that were produced while it was down.
+
 ## Configuration and implementation entry points
 
 | Component | Python module | Main configuration |

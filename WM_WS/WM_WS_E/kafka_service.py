@@ -235,6 +235,14 @@ class EngineKafkaService:
             result.ws_id, request_id, result.duration_seconds,
             result.accumulated_volume_liters, stopped_by,
         )
+        if getattr(self.engine, "central_reachable", True) is False:
+            LOGGER.warning("Irrigation %s finished while WM_Central is unreachable; its final summary "
+                           "waits in Kafka until WM_Central is back", request_id)
+            feed().record("LOCAL", "WM_Central", "IRRIGATION_COMPLETED_DURING_OUTAGE",
+                          ws_id=self.engine.config.ws_id, request_id=request_id,
+                          detail=f"Unable to connect to WM_Central: final summary ({reason}, "
+                                 f"{result.accumulated_volume_liters:.2f} L) kept in Kafka for WM_Central; "
+                                 "no new irrigation is accepted until it is back")
         self.flush_outbox()
 
     def _publish(self, event_type: str, request_id: str, operator_id: str, payload: dict[str, Any]) -> None:

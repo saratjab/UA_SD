@@ -22,6 +22,8 @@ WS_E_FAULT = "WS_E_FAULT"
 WS_E_FAULT_RESOLVED = "WS_E_FAULT_RESOLVED"
 FAULT_ACK = "FAULT_ACK"
 FAULT_NACK = "FAULT_NACK"
+WS_HEARTBEAT = "WS_HEARTBEAT"
+HEARTBEAT_ACK = "HEARTBEAT_ACK"
 
 ACK = "ACK"
 NACK = "NACK"
@@ -178,9 +180,31 @@ def hello_ack_message(ws_id: str) -> dict[str, str]:
     return {"type": HELLO_ACK, "ws_id": ws_id, "status": "OK"}
 
 
-def health_check_message(ws_id: str, sequence: int, central_connected: bool = True) -> dict[str, Any]:
+def heartbeat_message(ws_id: str, sequence: int) -> dict[str, Any]:
+    """Monitor -> Central life message, sent every health-check interval.
+
+    Central marks the WS Disconnected when these stop arriving, and the Monitor
+    detects a vanished Central when the HEARTBEAT_ACK does not come back."""
+    return {"type": WS_HEARTBEAT, "ws_id": ws_id, "sequence": sequence}
+
+
+def heartbeat_ack_message(ws_id: str, sequence: Any) -> dict[str, Any]:
+    return {"type": HEARTBEAT_ACK, "ws_id": ws_id, "sequence": sequence}
+
+
+def health_check_message(ws_id: str, sequence: int, central_connected: bool = True,
+                         central_session: int | None = None,
+                         central_down_since: str | None = None) -> dict[str, Any]:
     """Monitor -> Engine. ``central_connected`` lets the Engine refuse new
     irrigations while CENTRAL is unreachable (a running one still finishes).
-    Engines treat a missing field as True (older Monitors)."""
-    return {"type": HEALTH_CHECK, "ws_id": ws_id, "sequence": sequence,
-            "central_connected": central_connected}
+    ``central_session`` grows by one on every successful (re-)registration, so
+    the Engine notices a Central restart even when the outage was too short to
+    be reported as ``central_connected=False``. Engines treat missing fields as
+    "connected, unknown session" (older Monitors)."""
+    message: dict[str, Any] = {"type": HEALTH_CHECK, "ws_id": ws_id, "sequence": sequence,
+                               "central_connected": central_connected}
+    if central_session is not None:
+        message["central_session"] = central_session
+    if central_down_since is not None:
+        message["central_down_since"] = central_down_since
+    return message

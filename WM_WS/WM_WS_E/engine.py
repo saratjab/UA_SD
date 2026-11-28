@@ -4,6 +4,7 @@ import logging
 import socket
 import threading
 import time
+from datetime import datetime, timezone
 
 from common import protocol
 from common.event_panel import feed
@@ -15,6 +16,9 @@ from .valve import SolenoidValve
 
 
 LOGGER = logging.getLogger(__name__)
+
+UNABLE_TO_CONNECT = "Unable to connect to WM_Central"
+MAX_OUTAGE_HISTORY = 10
 
 
 class WateringStationEngine:
@@ -33,6 +37,11 @@ class WateringStationEngine:
         self.failed = False
         self.blocked = False
         self.central_reachable = True
+        self.central_session: int | None = None
+        self.central_down_since: str | None = None
+        self._central_down_monotonic: float | None = None
+        self.central_outages: list[dict[str, object]] = []
+        self._outage_lock = threading.Lock()
         self.monitor_socket: socket.socket | None = None
         self._monitor_ready = threading.Event()
         self._stop_event = threading.Event()
@@ -70,7 +79,9 @@ class WateringStationEngine:
     def close(self) -> None:
         self._stop_event.set()
         self._monitor_ready.clear()
-        self.irrigation.emergency_stop()
+        # The Engine process is going away: report it as an Engine fault, not a
+        # manual stop, so Central and the FO see why the watering ended.
+        self.irrigation.emergency_stop(reason="engine_error")
         if self.monitor_socket is not None:
             self.monitor_socket.close()
             self.monitor_socket = None
@@ -141,8 +152,11 @@ class WateringStationEngine:
 
     def _monitor_lost(self, detail: str) -> None:
         if self._monitor_ready.is_set():
+            LOGGER.error("WS FAULTY - Monitor unavailable (%s): irrigation stopped, no watering accepted "
+                         "(not even manually) until the Monitor is back", detail)
             feed().record("LOCAL", "WM_WS_M", "MONITOR_LOST", ws_id=self.config.ws_id,
-                          detail=f"{detail}; irrigation stopped")
+                          detail=f"WS FAULTY - Monitor unavailable: {detail}; irrigation stopped, "
+                                 "no watering accepted until the Monitor is back")
         self._monitor_ready.clear()
         self.irrigation.emergency_stop(reason="monitor_disconnected")
 
@@ -158,7 +172,11 @@ class WateringStationEngine:
             return protocol.nack_message("invalid_sequence")
 
         LOGGER.info("HEALTH_CHECK received")
-        self._apply_central_link(message.get("central_connected", True) is not False)
+        session = message.get("central_session")
+        down_since = message.get("central_down_since")
+        self._apply_central_link(message.get("central_connected", True) is not False,
+                                 session=session if isinstance(session, int) and not isinstance(session, bool) else None,
+                                 down_since=down_since if isinstance(down_since, str) else None)
         if self.failed:
             LOGGER.info("HEALTH_KO sent")
             return {
@@ -177,22 +195,61 @@ class WateringStationEngine:
             "status": "OK",
         }
 
-    def _apply_central_link(self, connected: bool) -> None:
+    def _apply_central_link(self, connected: bool, *, session: int | None = None,
+                            down_since: str | None = None) -> None:
+        """Track the Central link as reported by the Monitor and log every change.
+
+        The log keeps a trace of each outage (lost, back, how long), so after
+        Central is restored the station still shows that Central was down.
+        """
+        previous_session = self.central_session
+        if session is not None:
+            self.central_session = session
         if connected:
             if not self.central_reachable:
-                LOGGER.info("WM_WS_M reports WM_Central reachable again")
-                feed().record("IN", "WM_WS_M", "CENTRAL_REACHABLE", ws_id=self.config.ws_id)
+                self._finish_outage()
+            elif previous_session is not None and session is not None and session != previous_session:
+                # Central came back before a health check could report it down.
+                LOGGER.warning("WM_WS_M re-registered with WM_Central (session %s -> %s): "
+                               "WM_Central was restarted or the link dropped", previous_session, session)
+                feed().record("IN", "WM_WS_M", "CENTRAL_SESSION_RESTORED", ws_id=self.config.ws_id,
+                              detail="WM_Central connection was lost and restored; station registered again")
+                self._remember_outage(down_since or _utc_now(), _utc_now(), 0.0)
             self.central_reachable = True
             return
         if self.central_reachable:
             watering = self.irrigation.state is IrrigationState.WATERING
-            LOGGER.warning("Unable to connect to WM_Central (reported by WM_WS_M); %s",
+            self.central_down_since = down_since or _utc_now()
+            self._central_down_monotonic = time.monotonic()
+            LOGGER.warning("%s (reported by WM_WS_M); %s", UNABLE_TO_CONNECT,
                            "current irrigation continues until it ends, new starts refused"
                            if watering else "new starts refused")
             feed().record("IN", "WM_WS_M", "CENTRAL_UNREACHABLE", ws_id=self.config.ws_id,
-                          detail=("current irrigation continues; " if watering else "")
-                          + "new starts refused")
+                          detail=f"{UNABLE_TO_CONNECT}: "
+                                 + ("current irrigation continues until it ends; " if watering else "")
+                                 + "new starts refused")
         self.central_reachable = False
+
+    def _finish_outage(self) -> None:
+        started = self.central_down_since or _utc_now()
+        duration = time.monotonic() - (self._central_down_monotonic or time.monotonic())
+        ended = _utc_now()
+        LOGGER.info("WM_WS_M reports WM_Central reachable again after %.1f s", duration)
+        feed().record("IN", "WM_WS_M", "CENTRAL_REACHABLE", ws_id=self.config.ws_id,
+                      detail=f"WM_Central back after {duration:.0f} s outage; new irrigations accepted again")
+        self._remember_outage(started, ended, duration)
+        self.central_down_since = None
+        self._central_down_monotonic = None
+
+    def _remember_outage(self, started: str, ended: str, duration: float) -> None:
+        with self._outage_lock:
+            self.central_outages = (self.central_outages + [
+                {"started_at": started, "ended_at": ended, "duration_seconds": round(duration, 1)}
+            ])[-MAX_OUTAGE_HISTORY:]
+
+    def outages_snapshot(self) -> list[dict[str, object]]:
+        with self._outage_lock:
+            return [dict(item) for item in reversed(self.central_outages)]
 
     def simulate_failure(self) -> None:
         feed().record("LOCAL", "station menu", "SIMULATED_KO", ws_id=self.config.ws_id)
@@ -235,3 +292,7 @@ class WateringStationEngine:
                 self.monitor_socket.close()
             finally:
                 self.monitor_socket = None
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")

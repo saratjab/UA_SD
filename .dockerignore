@@ -1,7 +1,7 @@
 .git
 .gitignore
-.codex
-.agents
+.claude
+CLAUDE.md
 graphify-out
 **/__pycache__
 **/*.py[cod]
@@ -28,5 +28,4 @@ prompts/
 README.md
 PROJECT_CONTEXT.md
 Names.txt
-AGENTS.md
 
