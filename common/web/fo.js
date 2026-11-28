@@ -314,6 +314,8 @@
     });
     if (finished.length) setTimeout(loadStations, 500);
   }
+  const RECOVERY_NOTICE_MS = 30000;
+  let recoveryNoticeTimer = null;
   function applyStatus(data) {
     const chip = $("#central-chip");
     const link = data.central || {};
@@ -328,8 +330,13 @@
         el("div", { class: "body", text: "No heartbeat from WM_Central since " + WM.time(link.down_since) +
           ". Irrigations already running continue at their stations; their results are shown here when Central is back. New requests are refused until then." }))));
     }
+    // "Central was unavailable" is a short notice after recovery, not a
+    // permanent banner: it hides RECOVERY_NOTICE_MS after Central came back.
     const last = (link.outages || [])[0];
-    if (link.ok === true && last) {
+    const sinceBack = last && last.ended_at ? Date.now() - new Date(last.ended_at).getTime() : Infinity;
+    clearTimeout(recoveryNoticeTimer);
+    if (link.ok === true && last && sinceBack < RECOVERY_NOTICE_MS) {
+      recoveryNoticeTimer = setTimeout(() => replace($("#central-banner")), RECOVERY_NOTICE_MS - sinceBack);
       banners.push(el("div", { class: "banner warn" }, el("div", {},
         el("div", { class: "title", text: "WM_Central was unavailable" }),
         el("div", { class: "body", text: "From " + WM.time(last.started_at) + " to " + WM.time(last.ended_at) +
