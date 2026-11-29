@@ -41,9 +41,14 @@
     <section class="card stack">
       <div class="row"><h2>Central registration</h2><div class="grow"></div><span id="central-chip"></span></div>
       <dl class="kv" id="central-kv"></dl>
-      <p class="muted" style="margin:0;font-size:12.5px">Every health check tells the Engine whether Central is reachable. While it is not, the Engine halts irrigation and refuses new starts.</p>
+      <p class="muted" style="margin:0;font-size:12.5px">A life message (heartbeat) goes to Central every health check, and every health check tells the Engine whether Central is reachable. While it is not, a running irrigation finishes and new starts are refused.</p>
     </section>
   </div>
+
+  <section class="card stack">
+    <div class="row"><h2>WM_Central outages</h2><div class="grow"></div><span class="muted" style="font-size:12px">kept after Central is back</span></div>
+    <div id="outages"></div>
+  </section>
 
   <section class="section">
     <details class="collapsible" open>

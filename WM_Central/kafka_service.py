@@ -9,8 +9,9 @@ from uuid import uuid4
 from dataclasses import dataclass
 from typing import Any
 
-from common.kafka_contract import (ACTIVATION_REQUESTS, COMMAND_REJECTION_REASONS, OPERATOR_EVENTS, WS_COMMANDS, WS_EVENTS,
-                                   MessageValidationError, decode, envelope, message_key)
+from common.kafka_contract import (ACTIVATION_REQUESTS, CENTRAL_HEARTBEAT, CENTRAL_OPERATOR_ID, COMMAND_REJECTION_REASONS,
+                                   IRRIGATION_STATUS_REQUEST, OPERATOR_EVENTS, RESERVED_OPERATOR_IDS, WS_COMMANDS,
+                                   WS_EVENTS, MessageValidationError, decode, envelope, message_key, utc_timestamp)
 from common.event_panel import describe, feed
 from common.kafka_transport import KafkaPublisher, KafkaWorker
 
@@ -37,10 +38,15 @@ class CentralKafkaService:
     request id and idempotent transitions make an at-least-once Kafka delivery safe.
     """
     AUTHORIZATION_TIMEOUT_SECONDS = 90.0
+    # An activation request that waited longer than this in Kafka (e.g. sent
+    # while WM_Central was down) is denied instead of started late.
+    ACTIVATION_REQUEST_TTL_SECONDS = 60.0
+    HEARTBEAT_INTERVAL_SECONDS = 2.0
 
     def __init__(self, db: Database, state: StateManager, publisher: KafkaPublisher) -> None:
         self.db, self.state, self.publisher = db, state, publisher
         self.latest_telemetry: dict[str, LatestTelemetry] = {}
+        self.started_at = utc_timestamp()
         self._outbox_flush_lock = threading.Lock()
         state.set_termination_outgoing(self._central_termination_outgoing)
         self.flush_outbox()
@@ -112,10 +118,14 @@ class CentralKafkaService:
         return (message_id, topic, key, message)
 
     def activation_worker(self, bootstrap: str, consumer: Any | None = None) -> KafkaWorker:
-        return KafkaWorker(bootstrap, "wm-central-activation-v1", [ACTIVATION_REQUESTS], self.handle_activation_bytes, consumer)
+        # Static membership: a restarted Central takes its partitions back at
+        # once instead of waiting ~45 s for the crashed member's session to expire.
+        return KafkaWorker(bootstrap, "wm-central-activation-v1", [ACTIVATION_REQUESTS], self.handle_activation_bytes,
+                           consumer, group_instance_id="wm-central-activation-instance")
 
     def event_worker(self, bootstrap: str, consumer: Any | None = None) -> KafkaWorker:
-        return KafkaWorker(bootstrap, "wm-central-events-v1", [WS_EVENTS], self.handle_engine_bytes, consumer)
+        return KafkaWorker(bootstrap, "wm-central-events-v1", [WS_EVENTS], self.handle_engine_bytes,
+                           consumer, group_instance_id="wm-central-events-instance")
 
     def handle_activation_bytes(self, raw: bytes) -> bool:
         try:
@@ -125,6 +135,8 @@ class CentralKafkaService:
                           detail=describe(message["payload"]))
             if message["event_type"] == "AVAILABLE_STATIONS_REQUEST":
                 self.handle_available_stations_request(message)
+            elif message["event_type"] == IRRIGATION_STATUS_REQUEST:
+                self.handle_irrigation_status_request(message)
             else:
                 self.handle_activation(message)
             return True
@@ -161,6 +173,72 @@ class CentralKafkaService:
             request_id=request_id,
             key=operator_id,
         )
+        self.db.add_outgoing(*row)
+        self.flush_outbox()
+
+    def publish_heartbeat(self) -> bool:
+        """Life signal for every FO: "WM_Central is up" (best effort, not stored).
+
+        ``central_started_at`` changes when Central restarts, so an FO notices a
+        restart even when the outage was shorter than its heartbeat timeout.
+        """
+        message = envelope(CENTRAL_HEARTBEAT,
+                           {"central_started_at": self.started_at,
+                            "interval_seconds": self.HEARTBEAT_INTERVAL_SECONDS},
+                           operator_id=CENTRAL_OPERATOR_ID)
+        return self.publisher.publish_nowait(OPERATOR_EVENTS, message, key=CENTRAL_OPERATOR_ID)
+
+    _OPERATOR_END_REASONS = {
+        EndReason.DURATION: "TIME_LIMIT", EndReason.TARGET_VOLUME: "TARGET_VOLUME",
+        EndReason.MANUAL: "MANUAL_STOP", EndReason.LEAK: "LEAK_DETECTED",
+        EndReason.BLOCKED: "STATION_BLOCKED", EndReason.DISCONNECTED: "MONITOR_DISCONNECTED",
+        EndReason.CENTRAL_RESTART: "CENTRAL_RESTART",
+    }
+
+    def handle_irrigation_status_request(self, message: dict[str, Any]) -> None:
+        """An FO asks what happened to one of its requests (after a Central outage).
+
+        Answers from the SQLite record: the final summary if it ended, its
+        current state if it is still live, or UNKNOWN. Each answer has its own
+        identity so the outbox never drops it as a duplicate of an earlier one.
+        """
+        self._require(message, "operator_id", "request_id")
+        payload = message["payload"]
+        target = payload.get("target_request_id")
+        if not isinstance(target, str) or not target:
+            raise MessageValidationError("missing payload.target_request_id")
+        operator_id, query_id = message["operator_id"], message["request_id"]
+        record = self.db.get_irrigation(target)
+        identity = f"status-reply:{target}:{query_id}"
+        common = {"operator_id": operator_id, "request_id": target, "key": operator_id}
+        if record is None or record.operator_id != operator_id:
+            row = self._outgoing(OPERATOR_EVENTS, "ACTIVATION_STATUS", {"status": "UNKNOWN", "reason": "NO_RECORD",
+                                                                       "resync": True},
+                                 identity, ws_id=message.get("ws_id"), **common)
+        elif record.status is IrrigationStatus.ENDED:
+            result: dict[str, Any] = {
+                "end_reason": self._OPERATOR_END_REASONS.get(record.end_reason, record.end_reason.value if record.end_reason else "UNKNOWN"),
+                "resync": True,
+            }
+            if record.duration_s is not None:
+                result["duration_seconds"] = record.duration_s
+            if record.total_volume_l is not None:
+                result["accumulated_volume_liters"] = record.total_volume_l
+            if record.requested_volume_l is not None:
+                result["target_volume_liters"] = record.requested_volume_l
+            row = self._outgoing(OPERATOR_EVENTS, "IRRIGATION_COMPLETED", result, identity, ws_id=record.ws_id, **common)
+        elif record.status is IrrigationStatus.DENIED:
+            row = self._outgoing(OPERATOR_EVENTS, "ACTIVATION_DENIED",
+                                 {"reason": record.deny_reason.value if record.deny_reason else "DENIED", "resync": True},
+                                 identity, ws_id=record.ws_id, **common)
+        else:
+            live: dict[str, Any] = {"status": record.status.value, "reason": None, "resync": True}
+            latest = self.latest_telemetry.get(record.ws_id)
+            if latest is not None and latest.request_id == record.request_id:
+                live.update({"duration_seconds": latest.duration_seconds,
+                             "accumulated_volume_liters": latest.accumulated_volume_liters,
+                             "flow_rate_lpm": latest.flow_rate_lpm})
+            row = self._outgoing(OPERATOR_EVENTS, "ACTIVATION_STATUS", live, identity, ws_id=record.ws_id, **common)
         self.db.add_outgoing(*row)
         self.flush_outbox()
 
@@ -205,6 +283,14 @@ class CentralKafkaService:
                 self.db.add_outgoing(*row)
             self.flush_outbox()
             return
+        age = self._message_age_seconds(message)
+        if age is not None and age > self.ACTIVATION_REQUEST_TTL_SECONDS:
+            LOGGER.warning("Denying activation %s: it waited %.0f s in Kafka (WM_Central was unavailable)",
+                           request_id, age)
+            feed().record("LOCAL", f"WM_FO {operator_id}", "ACTIVATION_EXPIRED", ws_id=ws_id, request_id=request_id,
+                          detail=f"request waited {age:.0f} s while WM_Central was unavailable; not started late")
+            self._notify(operator_id, request_id, ws_id, "ACTIVATION_DENIED", {"reason": "REQUEST_EXPIRED"})
+            return
         with self.state.exclusive():
             reason = None
             if not operator.active:
@@ -244,6 +330,19 @@ class CentralKafkaService:
         request_id, ws_id, payload = message["request_id"], message["ws_id"], message["payload"]
         record = self.db.get_irrigation(request_id)
         if record is None or record.ws_id != ws_id:
+            operator_id = message.get("operator_id")
+            if (record is None and event_type == "IRRIGATION_COMPLETED" and isinstance(operator_id, str)
+                    and operator_id and operator_id not in RESERVED_OPERATOR_IDS):
+                # Safety net: never lose an operator's final summary, even if this
+                # Central has no record of the request (e.g. a database restore).
+                LOGGER.warning("Relaying final summary of unknown request %s to %s", request_id, operator_id)
+                feed().record("LOCAL", f"WM_FO {operator_id}", "COMPLETION_RELAYED", ws_id=ws_id,
+                              request_id=request_id, detail="no Central record; Engine summary forwarded to the operator")
+                self.db.add_outgoing(*self._outgoing(OPERATOR_EVENTS, "IRRIGATION_COMPLETED", payload,
+                                                     f"completed:{request_id}", operator_id=operator_id,
+                                                     ws_id=ws_id, request_id=request_id, key=operator_id))
+                self.flush_outbox()
+                return
             LOGGER.warning("Ignoring event for unknown/mismatched request %s", request_id); return
         if event_type == "IRRIGATION_STARTED":
             outgoing = [self._outgoing(OPERATOR_EVENTS, "IRRIGATION_STARTED", {}, f"started:{request_id}", operator_id=record.operator_id, ws_id=ws_id, request_id=request_id, key=record.operator_id)] if record.operator_id else []
@@ -357,6 +456,16 @@ class CentralKafkaService:
             row = self._outgoing(OPERATOR_EVENTS, event_type, payload, f"{event_type}:{request_id}:{detail}", operator_id=operator_id, ws_id=ws_id, request_id=request_id, key=operator_id)
             self.db.add_outgoing(*row)
             self.flush_outbox()
+
+    @staticmethod
+    def _message_age_seconds(message: dict[str, Any]) -> float | None:
+        try:
+            sent = datetime.fromisoformat(str(message["timestamp"]).replace("Z", "+00:00"))
+        except (KeyError, ValueError):
+            return None
+        if sent.tzinfo is None:
+            sent = sent.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - sent).total_seconds()
 
     @staticmethod
     def _require(message: dict[str, Any], *fields: str) -> None:

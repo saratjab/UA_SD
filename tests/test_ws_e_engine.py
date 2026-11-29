@@ -154,7 +154,8 @@ class EngineTests(unittest.TestCase):
 
         self.assertFalse(valve.is_open)
         self.assertTrue(controller.wait_until_finished(timeout=2))
-        self.assertEqual(controller.last_result.stopped_by, "manual")
+        # Shutting the Engine down is an Engine fault (reported as ENGINE_FAULT).
+        self.assertEqual(controller.last_result.stopped_by, "engine_error")
 
     def test_health_checks_work_while_irrigation_is_running(self) -> None:
         valve = SolenoidValve()

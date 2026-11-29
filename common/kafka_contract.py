@@ -17,6 +17,12 @@ CENTRAL_OPERATOR_ID = "CENTRAL"
 LOCAL_OPERATOR_ID = "LOCAL"
 RESERVED_OPERATOR_IDS = frozenset({CENTRAL_OPERATOR_ID, LOCAL_OPERATOR_ID})
 
+# Central -> every FO on OPERATOR_EVENTS (operator_id=CENTRAL): "WM_Central is up".
+CENTRAL_HEARTBEAT = "CENTRAL_HEARTBEAT"
+# FO -> Central on ACTIVATION_REQUESTS: "what happened to request X?" (resync
+# after a Central outage); payload {"target_request_id": X}.
+IRRIGATION_STATUS_REQUEST = "IRRIGATION_STATUS_REQUEST"
+
 TOPIC_KEYS = {
     ACTIVATION_REQUESTS: "ws_id",
     WS_COMMANDS: "ws_id",

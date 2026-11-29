@@ -14,7 +14,7 @@ from common.web_console import (ApiError, ApiRequest, ConsoleServer, optional_po
 
 from .config import parse_args
 from .file_runner import FILE_REQUEST_DELAY_SECONDS, FILE_REQUEST_GRACE_SECONDS, FileRun
-from .kafka_client import FieldOperator
+from .kafka_client import CentralUnavailable, FieldOperator
 from .request_file import parse_request_lines, read_request_file
 
 LOGGER = logging.getLogger("wm_fo")
@@ -224,7 +224,11 @@ def _interactive_loop(operator: FieldOperator, timeout: float, active: _ActiveRe
         except ValueError:
             print("Duration must be a positive whole number.")
             continue
-        request_id = operator.request_irrigation(ws_id, duration, None)
+        try:
+            request_id = operator.request_irrigation(ws_id, duration, None)
+        except CentralUnavailable as exc:
+            print(f"{exc}.", flush=True)
+            continue
         active.watch(operator, request_id, max(timeout, duration + FILE_REQUEST_GRACE_SECONDS))
         operator.wait_for_decision(request_id, DECISION_WAIT_SECONDS)
 
@@ -265,6 +269,8 @@ def console_routes(operator: FieldOperator, active: _ActiveRequests, timeout: fl
             request_id = operator.request_irrigation(ws_id, duration, target)
         except ValueError as exc:
             raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        except CentralUnavailable as exc:
+            raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, str(exc)) from None
         except Exception as exc:
             LOGGER.warning("Could not send irrigation request from the web console: %s", exc)
             raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "Kafka is unavailable; the request was not sent") from None
@@ -363,6 +369,7 @@ def main(argv: list[str] | None = None) -> int:
             poll_thread.start()
             if not poll_ready.wait(timeout=10.0) or poll_failed.is_set():
                 raise KafkaUnavailable("Field Operator Kafka polling loop did not become ready")
+            operator.start_central_watchdog(poll_stop)
         except KafkaUnavailable as exc:
             LOGGER.error("Field Operator cannot start without Kafka: %s", exc)
             exit_code = 1

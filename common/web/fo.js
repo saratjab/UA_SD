@@ -72,17 +72,22 @@
     }));
   }
 
+  function recovered(r) {
+    return r.recovered ? " Result recovered after the WM_Central outage." : "";
+  }
+
   function summary(r) {
     switch (r.status) {
       case "SUBMITTED": return "Waiting for Central to authorize the request…";
       case "AUTHORIZED": return "Authorized by Central — waiting for the station to open its valve…";
       case "WATERING": return "The station is watering.";
-      case "COMPLETED": return "Finished: " + WM.reason(r.end_reason || "completed") + ".";
-      case "STOPPED": return "Stopped before the end (" + WM.reason(r.end_reason) + ").";
-      case "INTERRUPTED": return "Interrupted: " + WM.reason(r.end_reason) + ".";
+      case "COMPLETED": return "Finished: " + WM.reason(r.end_reason || "completed") + "." + recovered(r);
+      case "STOPPED": return "Stopped before the end (" + WM.reason(r.end_reason) + ")." + recovered(r);
+      case "INTERRUPTED": return "Interrupted: " + WM.reason(r.end_reason) + "." + recovered(r);
       case "DENIED": return "Central denied the request: " + WM.reason(r.reason || "unknown reason") + ".";
       case "REJECTED": return "The station could not start: " + WM.reason(r.reason || "unknown reason") + ".";
-      case "NO_RESULT": return "No final result arrived in time; the station may still report it.";
+      case "NO_RESULT": return r.reason === "NO_RECORD" ? "WM_Central has no record of this request."
+        : "No final result yet (WM_Central may be unreachable); it is shown as soon as Central reports it.";
       default: return "";
     }
   }
@@ -309,12 +314,35 @@
     });
     if (finished.length) setTimeout(loadStations, 500);
   }
+  const RECOVERY_NOTICE_MS = 30000;
+  let recoveryNoticeTimer = null;
   function applyStatus(data) {
     const chip = $("#central-chip");
     const link = data.central || {};
     chip.className = "chip " + (link.ok === true ? "ok" : link.ok === false ? "bad" : "");
-    chip.textContent = "Central: " + (link.ok === true ? "reachable" : link.ok === false ? "not answering" : "checking");
+    chip.textContent = link.ok === false && link.down_since ? "Unable to connect to WM_Central"
+      : "Central: " + (link.ok === true ? "reachable" : link.ok === false ? "not answering" : "checking");
     chip.title = link.checked_at ? "last answer " + WM.ago(link.checked_at) : "";
+    const banners = [];
+    if (link.ok === false && link.down_since) {
+      banners.push(el("div", { class: "banner bad" }, el("div", {},
+        el("div", { class: "title", text: "Unable to connect to WM_Central" }),
+        el("div", { class: "body", text: "No heartbeat from WM_Central since " + WM.time(link.down_since) +
+          ". Irrigations already running continue at their stations; their results are shown here when Central is back. New requests are refused until then." }))));
+    }
+    // "Central was unavailable" is a short notice after recovery, not a
+    // permanent banner: it hides RECOVERY_NOTICE_MS after Central came back.
+    const last = (link.outages || [])[0];
+    const sinceBack = last && last.ended_at ? Date.now() - new Date(last.ended_at).getTime() : Infinity;
+    clearTimeout(recoveryNoticeTimer);
+    if (link.ok === true && last && sinceBack < RECOVERY_NOTICE_MS) {
+      recoveryNoticeTimer = setTimeout(() => replace($("#central-banner")), RECOVERY_NOTICE_MS - sinceBack);
+      banners.push(el("div", { class: "banner warn" }, el("div", {},
+        el("div", { class: "title", text: "WM_Central was unavailable" }),
+        el("div", { class: "body", text: "From " + WM.time(last.started_at) + " to " + WM.time(last.ended_at) +
+          " (" + WM.duration(last.duration_seconds) + "). Requests that were in progress were checked again with Central." }))));
+    }
+    replace($("#central-banner"), banners);
   }
 
   const addEvents = WM.eventTable({ body: $("#event-rows"), filter: $("#event-filter"), empty: $("#event-empty") });

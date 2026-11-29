@@ -17,11 +17,12 @@
     const centralUp = monitorUp && s.central.reachable;
 
     const banners = [];
-    if (!monitorUp) banners.push(banner("bad", "Monitor disconnected", "No health-check session with WM_WS_M. Irrigation is stopped and new starts are refused until the Monitor accepts this Engine again."));
-    else if (!s.central.reachable) banners.push(banner("bad", "Monitor reports Central unreachable", "WM_WS_M lost its connection to WM_Central, Unable to connect to WM_Central: an irrigation in progress runs to its end, and new starts are refused until the Monitor reports Central is back."));
+    if (!monitorUp) banners.push(banner("bad", "Faulty — Monitor disconnected", "No health-check session with WM_WS_M. Irrigation is stopped and new starts are refused until the Monitor accepts this Engine again."));
+    else if (!s.central.reachable) banners.push(banner("bad", "Unable to connect to WM_Central", "WM_WS_M lost its connection to WM_Central" + (s.central.down_since ? " at " + WM.time(s.central.down_since) : "") + ": an irrigation in progress runs to its end, and new starts are refused until the Monitor reports Central is back."));
     if (s.failed) banners.push(banner("warn", "Simulated failure active", "The Engine answers KO to health checks. Central shows this station as faulted until you clear the failure."));
     if (s.blocked) banners.push(banner("warn", "Blocked by Central", "Central blocked this station. It will not water until Central activates it."));
     replace($("#banners"), banners);
+    WM.outages($("#outages"), s.central.outages, monitorUp && !s.central.reachable ? s.central.down_since : null);
 
     WM.chain($("#chain"), [
       { icon: "E", name: "Engine " + (s.ws_id || ""), state: WM.label(s.state), self: true },
@@ -34,7 +35,7 @@
 
     const valve = $("#valve");
     valve.className = "valve" + (watering ? " on" : s.failed ? " fail" : "");
-    $("#state-text").textContent = watering ? "Watering" : s.failed ? "Failed" : "Idle";
+    $("#state-text").textContent = watering ? "Watering" : s.failed ? "Failed" : !monitorUp ? "Faulty" : "Idle";
     $("#state-sub").textContent = watering ? "Valve open · nominal flow " + WM.flow(s.flow_rate_lpm) : s.valve_open ? "Valve open" : "Valve closed";
     replace($("#state-chip"), WM.chip(s.state));
 

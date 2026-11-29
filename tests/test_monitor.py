@@ -18,6 +18,7 @@ class FakeCentralClient:
         self.unreachable = False
         self.connect_calls = 0
         self.register_calls = 0
+        self.dropped = False
 
     def connect(self) -> None:
         self.connect_calls += 1
@@ -32,6 +33,11 @@ class FakeCentralClient:
         if not self.connected:
             raise RuntimeError("Central client is not connected")
         return True
+
+    def heartbeat(self) -> bool:
+        if self.connected and self.dropped:
+            raise protocol.ConnectionClosedError("no HEARTBEAT_ACK from WM_Central")
+        return self.check_connection()
 
     def register(self) -> bool:
         self.register_calls += 1

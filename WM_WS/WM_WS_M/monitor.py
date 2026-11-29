@@ -16,6 +16,10 @@ from .ws_e_server import EngineServer
 
 LOGGER = logging.getLogger(__name__)
 
+CENTRAL_STILL_DOWN_LOG_INTERVAL = 15.0
+MAX_OUTAGE_HISTORY = 10
+UNABLE_TO_CONNECT = "Unable to connect to WM_Central"
+
 
 class WateringStationMonitor:
     def __init__(
@@ -33,6 +37,16 @@ class WateringStationMonitor:
         self._last_health_connection_usable = False
         self._status_lock = threading.Lock()
         self._last_fault: tuple[str, str] | None = None
+        # Central link bookkeeping, so every outage leaves a trace in the logs
+        # and on the Monitor page even after Central is back.
+        self._central_up: bool | None = None
+        self._central_session = 0
+        self._central_down_since: str | None = None
+        self._central_down_monotonic: float | None = None
+        self._central_down_reason = ""
+        self._reconnect_attempts = 0
+        self._last_still_down_log = 0.0
+        self._outages: list[dict] = []
         self._status: dict = {
             "engine": {"connected": False, "since": None},
             "central": {"connected": None, "checked_at": None},
@@ -123,6 +137,13 @@ class WateringStationMonitor:
         with self._status_lock:
             snapshot = {key: (list(value) if isinstance(value, list) else dict(value))
                         for key, value in self._status.items()}
+            snapshot["central"].update({
+                "session": self._central_session,
+                "down_since": self._central_down_since,
+                "down_reason": self._central_down_reason or None,
+                "reconnect_attempts": self._reconnect_attempts,
+                "outages": [dict(item) for item in reversed(self._outages)],
+            })
         last = snapshot["health"][-1] if snapshot["health"] else None
         return {
             "ws_id": self.config.ws_id,
@@ -141,7 +162,9 @@ class WateringStationMonitor:
     def perform_health_check(self, engine_socket: socket.socket, sequence: int) -> bool:
         central_connected = self._ensure_central_registration()
         self._last_health_connection_usable = False
-        message = protocol.health_check_message(self.config.ws_id, sequence, central_connected)
+        message = protocol.health_check_message(self.config.ws_id, sequence, central_connected,
+                                                central_session=self._central_session,
+                                                central_down_since=self._central_down_since)
         try:
             protocol.send_message(engine_socket, message)
             engine_socket.settimeout(self.config.health_timeout)
@@ -220,24 +243,101 @@ class WateringStationMonitor:
             return False
 
     def _ensure_central_registration(self) -> bool:
-        """Keep one registration per live Central session and reconnect if lost."""
-        connected = self._check_central_registration()
+        """Keep one registration per live Central session and reconnect if lost.
+
+        Called every health-check interval. Each call sends a heartbeat (life
+        message) on the live session; if it fails the Monitor reconnects and
+        registers again. Every change of the link is written to the event log.
+        """
+        connected, lost_reason = self._check_central_registration()
+        self._note_central_link(connected, lost_reason)
         self._record_central(connected)
         return connected
 
-    def _check_central_registration(self) -> bool:
+    def _check_central_registration(self) -> tuple[bool, str | None]:
+        """Return (connected now, why the previous session died - if it did)."""
+        lost_reason: str | None = None
         try:
-            return self.central_client.check_connection()
-        except (OSError, protocol.ProtocolError, RuntimeError) as exc:
-            LOGGER.warning("WM_Central connection lost; reconnecting: %s", exc)
+            if self.central_client.heartbeat():
+                return True, None
+        except RuntimeError:
+            pass  # no session yet (first start, or the last reconnect failed)
+        except (OSError, protocol.ProtocolError) as exc:
+            lost_reason = str(exc) or exc.__class__.__name__
+            LOGGER.warning("%s: session lost (%s); reconnecting", UNABLE_TO_CONNECT, lost_reason)
 
         self.central_client.close()
         try:
             self.central_client.connect()
-            return self.central_client.register()
+            if self.central_client.register():
+                self._central_session += 1
+                return True, lost_reason
+            reason = "registration rejected by WM_Central"
         except (OSError, protocol.ProtocolError, RuntimeError) as exc:
-            LOGGER.error("Could not reconnect to WM_Central: %s", exc)
-            return False
+            reason = str(exc) or exc.__class__.__name__
+            self.central_client.close()
+        LOGGER.debug("Could not reconnect to WM_Central: %s", reason)
+        return False, lost_reason or reason
+
+    def _note_central_link(self, connected: bool, lost_reason: str | None) -> None:
+        """Log transitions of the Central link: lost, still down, reconnected."""
+        now_monotonic = time.monotonic()
+        was_up = self._central_up
+        if lost_reason is not None and self._central_down_since is None and (was_up or not connected):
+            # Up -> down (or Central unreachable from the very first attempt).
+            self._central_down_since = utc_timestamp()
+            self._central_down_monotonic = now_monotonic
+            self._central_down_reason = lost_reason
+            self._reconnect_attempts = 0
+            self._last_still_down_log = now_monotonic
+            event = "CENTRAL_CONNECTION_LOST" if was_up else "CENTRAL_UNREACHABLE"
+            detail = (f"{UNABLE_TO_CONNECT}: {lost_reason}. A running irrigation continues until it ends; "
+                      "new waterings are refused until Central is back")
+            LOGGER.error("%s (%s)", UNABLE_TO_CONNECT, lost_reason)
+            feed().record("LOCAL", "WM_Central", event, ws_id=self.config.ws_id, detail=detail)
+
+        if connected:
+            if self._central_down_since is not None:
+                self._finish_outage(now_monotonic)
+            self._central_up = True
+            return
+
+        self._central_up = False
+        self._reconnect_attempts += 1
+        if (self._central_down_monotonic is not None
+                and now_monotonic - self._last_still_down_log >= CENTRAL_STILL_DOWN_LOG_INTERVAL):
+            self._last_still_down_log = now_monotonic
+            down_for = now_monotonic - self._central_down_monotonic
+            LOGGER.warning("%s for %.0f s (%d reconnect attempts)", UNABLE_TO_CONNECT, down_for,
+                           self._reconnect_attempts)
+            feed().record("LOCAL", "WM_Central", "CENTRAL_STILL_UNREACHABLE", ws_id=self.config.ws_id,
+                          detail=f"{UNABLE_TO_CONNECT} for {down_for:.0f} s, "
+                                 f"{self._reconnect_attempts} reconnect attempts")
+
+    def _finish_outage(self, now_monotonic: float) -> None:
+        started = self._central_down_since
+        duration = now_monotonic - (self._central_down_monotonic or now_monotonic)
+        ended = utc_timestamp()
+        outage = {"started_at": started, "ended_at": ended, "duration_seconds": round(duration, 1),
+                  "reason": self._central_down_reason, "reconnect_attempts": self._reconnect_attempts}
+        with self._status_lock:
+            self._outages = (self._outages + [outage])[-MAX_OUTAGE_HISTORY:]
+        LOGGER.info("WM_Central reachable again after %.1f s outage (%s - %s); WS %s registered again",
+                    duration, started, ended, self.config.ws_id)
+        feed().record("LOCAL", "WM_Central", "CENTRAL_RECONNECTED", ws_id=self.config.ws_id,
+                      detail=f"WM_Central back after {duration:.0f} s outage "
+                             f"(lost {_clock(started)}, back {_clock(ended)}); station registered again")
+        self._central_down_since = None
+        self._central_down_monotonic = None
+        self._central_down_reason = ""
+        self._reconnect_attempts = 0
+
+
+def _clock(timestamp: str | None) -> str:
+    """HH:MM:SS UTC part of an ISO timestamp, for one-line log details."""
+    if not timestamp or "T" not in timestamp:
+        return timestamp or "?"
+    return timestamp.split("T", 1)[1].rstrip("Z") + " UTC"
 
 
 def utc_timestamp() -> str:

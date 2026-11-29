@@ -52,7 +52,8 @@ def main(argv: list[str] | None = None) -> int:
             thread.start(); kafka_threads.append(thread)
     except KafkaUnavailable as exc:
         LOGGER.error("Kafka integration disabled: %s", exc)
-    server = CentralSocketServer(config.socket_host, config.socket_port, state)
+    server = CentralSocketServer(config.socket_host, config.socket_port, state,
+                                 heartbeat_timeout=getattr(config, "monitor_heartbeat_timeout", 5.0))
     outbox_thread: threading.Thread | None = None
     admin_server = (
         CentralAdminServer(
@@ -120,6 +121,11 @@ def _outbox_loop(service: CentralKafkaService, stop: threading.Event) -> None:
                 service.prune_outbox()
             except Exception:
                 LOGGER.exception("Could not prune delivered outbox messages")
+        if ticks % int(service.HEARTBEAT_INTERVAL_SECONDS) == 0:
+            try:
+                service.publish_heartbeat()
+            except Exception:
+                LOGGER.exception("Could not publish the Central heartbeat")
         if stop.wait(1.0):
             return
         ticks += 1

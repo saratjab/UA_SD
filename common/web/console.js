@@ -270,6 +270,25 @@
     return { stop() { stopped = true; if (controller) controller.abort(); } };
   };
 
+  // History of WM_Central outages seen by this component. It stays on the
+  // page after Central is back, so an outage always leaves a visible trace.
+  WM.outages = function (container, outages, downSince) {
+    const rows = [];
+    if (downSince) {
+      rows.push(WM.el("dt", { class: "bad", text: "Now" }),
+        WM.el("dd", { class: "bad", text: "Unable to connect to WM_Central since " + WM.time(downSince) + " (" + WM.ago(downSince) + ")" }));
+    }
+    (outages || []).forEach((o) => {
+      rows.push(WM.el("dt", { text: WM.time(o.started_at) + " → " + WM.time(o.ended_at) }),
+        WM.el("dd", { text: "down " + WM.duration(o.duration_seconds || 0) + (o.reason ? " · " + o.reason : "") }));
+    });
+    if (!rows.length) {
+      WM.replace(container, WM.el("p", { class: "muted", style: "margin:0;font-size:12.5px", text: "No WM_Central outage since this component started." }));
+      return;
+    }
+    WM.replace(container, WM.el("dl", { class: "kv" }, ...rows));
+  };
+
   WM.chain = function (container, nodes) {
     const parts = [];
     nodes.forEach((node, index) => {
