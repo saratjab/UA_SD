@@ -5,7 +5,12 @@ import sys
 import threading
 from collections.abc import Callable
 
+from common.event_panel import feed
+
+from .audit import ADMIN, Actor
 from .database import CENTRAL_OPERATOR_ID
+
+MENU_ACTOR = Actor("ADMIN", "central-menu", "local console")
 from .models import StationStatus, StationView
 from .state_manager import StateManager
 
@@ -42,7 +47,6 @@ def log_station_table(logger: logging.Logger, state: StateManager) -> None:
 
 
 def monitor_loop(state: StateManager, stop: threading.Event, interval: float = 1.0) -> None:
-    """Refresh the terminal view without holding up Kafka or socket workers."""
     logger = logging.getLogger("wm_central.monitor")
     previous: str | None = None
     while not stop.wait(interval):
@@ -53,7 +57,6 @@ def monitor_loop(state: StateManager, stop: threading.Event, interval: float = 1
 
 
 def select_station_ids(selection: str, state: StateManager) -> list[str]:
-    """Resolve one WS ID or the `all` selector against the current registry."""
     stations = state.snapshot()
     if selection.strip().lower() == "all":
         return [station.ws_id for station in stations]
@@ -62,7 +65,6 @@ def select_station_ids(selection: str, state: StateManager) -> list[str]:
 
 
 def execute_control_line(line: str, state: StateManager, service: object, logger: logging.Logger | None = None) -> bool:
-    """Run START/BLOCK/ACTIVATE line; return False for exit, True otherwise."""
     logger = logger or logging.getLogger("wm_central.control")
     args = line.split()
     if not args:
@@ -110,11 +112,6 @@ def execute_control_line(line: str, state: StateManager, service: object, logger
 
 
 def control_loop(state: StateManager, service: object, stop: threading.Event) -> None:
-    """Run the optional terminal menu on its own thread.
-
-    EOF disables the menu only; it must never stop the Central service. In
-    headless deployments callers should avoid starting this thread at all.
-    """
     logger = logging.getLogger("wm_central.control")
     if not _stdin_is_interactive():
         logger.info("Interactive menu disabled: stdin is not an interactive terminal")
@@ -135,7 +132,6 @@ def control_loop(state: StateManager, service: object, stop: threading.Event) ->
 
 
 def start_control_menu(state: StateManager, service: object, stop: threading.Event) -> threading.Thread | None:
-    """Start the optional menu only when stdin is attached to a terminal."""
     if not _stdin_is_interactive():
         logging.getLogger("wm_central.control").info(
             "Interactive Central menu disabled: stdin is not a terminal; the service continues headlessly"
@@ -163,6 +159,8 @@ def show_control_menu(logger: logging.Logger | None = None) -> None:
         "  7. Activate all stations\n"
         "  8. Stop irrigation on one station\n"
         "  9. Stop all active irrigations\n"
+        " 10. Restore keys of one station (revoke its encryption key)\n"
+        " 11. Show the audit log (last 20 entries) and verify its integrity\n"
         "  0. Close menu"
     )
 
@@ -175,7 +173,6 @@ def execute_menu_choice(
     *,
     input_fn: Callable[[str], str] | None = None,
 ) -> bool:
-    """Execute one numbered Central menu choice; return False for menu exit."""
     logger = logger or logging.getLogger("wm_central.control")
     read = input_fn or input
     choice = choice.strip()
@@ -186,8 +183,12 @@ def execute_menu_choice(
         return True
     if choice in {"8", "9"}:
         return _stop_from_menu(choice == "9", state, service, logger, read)
+    if choice == "10":
+        return _restore_keys_from_menu(state, logger, read)
+    if choice == "11":
+        return _show_audit(state, logger)
     if choice not in {"2", "3", "4", "5", "6", "7"}:
-        logger.error("Invalid menu choice %r. Enter a number from 0 to 9.", choice)
+        logger.error("Invalid menu choice %r. Enter a number from 0 to 11.", choice)
         return True
 
     action = {"2": "START", "3": "START", "4": "BLOCK", "5": "BLOCK", "6": "ACTIVATE", "7": "ACTIVATE"}[choice]
@@ -222,17 +223,57 @@ def execute_menu_choice(
             if record is None or record.status.value != "AUTHORIZED":
                 reason = getattr(getattr(record, "deny_reason", None), "value", "unknown")
                 logger.warning("Irrigation denied for station %s (request %s): %s", target, request_id, reason)
+                _audit_menu(state, "start", target, False, request_id=request_id, duration_seconds=duration, reason=reason)
             else:
                 logger.info("Irrigation authorized for station %s (request %s)", target, request_id)
+                _audit_menu(state, "start", target, True, request_id=request_id, duration_seconds=duration)
         return True
 
     event = "BLOCK_WS" if action == "BLOCK" else "ACTIVATE_WS"
     for target in targets:
         ok = service.issue_station_command(event, target)
+        _audit_menu(state, action.lower(), target, ok)
         if ok:
             logger.info("%s accepted for station %s", action, target)
         else:
             logger.warning("%s refused for station %s (disconnected, faulted, or invalid state)", action, target)
+    return True
+
+
+def _show_audit(state: StateManager, logger: logging.Logger) -> bool:
+    log = state._db.audit
+    lines = ["TIME                      CATEGORY    ACTION                 RESULT   WHO                    FROM             STATION"]
+    for e in reversed(log.query(limit=20)):
+        who = e["actor_type"] + (f":{e['actor_id']}" if e["actor_id"] else "")
+        lines.append(f"{e['ts']:<25} {e['category']:<11} {e['action']:<22} {e['outcome']:<8} {who[:22]:<22} "
+                     f"{(e['source_ip'] or '-'):<16} {e['ws_id'] or '-'}")
+    check = log.verify()
+    lines.append("Integrity: " + (f"hash chain intact ({check['entries']} entries)" if check["ok"]
+                                  else f"TAMPERED at entry #{check['first_bad_id']}"))
+    logger.info("Audit log:\n%s", "\n".join(lines))
+    return True
+
+
+def _audit_menu(state: StateManager, command: str, ws_id: str, ok: bool, **details: object) -> None:
+    audit = getattr(state, "audit", None)
+    if callable(audit):
+        audit(ADMIN, "ADMIN_COMMAND", "SUCCESS" if ok else "FAILURE", actor=MENU_ACTOR, ws_id=ws_id,
+              command=command, station_id=ws_id, **details)
+
+
+def _restore_keys_from_menu(state: StateManager, logger: logging.Logger, read: Callable[[str], str]) -> bool:
+    ws_id = read("Station ID: ").strip()
+    if not select_station_ids(ws_id, state) or ws_id.lower() == "all":
+        logger.error("Invalid station ID %r; no registered station matches it", ws_id)
+        return True
+    revoked = state.restore_keys(ws_id, actor=MENU_ACTOR)
+    if revoked is None:
+        logger.warning("Station %s has no active encryption key", ws_id)
+        return True
+    feed().record("LOCAL", f"WM_WS_M {ws_id}", "KEYS_RESTORED", ws_id=ws_id,
+                  detail=f"key v{revoked} revoked from the Central menu; station offline until it authenticates again")
+    logger.warning("Keys of station %s restored: key v%d revoked, station offline until its Monitor "
+                   "authenticates again (Monitor menu option 3)", ws_id, revoked)
     return True
 
 
@@ -243,7 +284,6 @@ def _stop_from_menu(
     logger: logging.Logger,
     read: Callable[[str], str],
 ) -> bool:
-    """Menu 8/9: stop the live irrigation on one station, or on every station."""
     live = service.db.live_irrigations()
     if all_stations:
         targets = sorted(live)
@@ -261,7 +301,9 @@ def _stop_from_menu(
         targets = [ws_id]
     for target in targets:
         request_id = live[target].request_id
-        if service.issue_station_command("STOP_IRRIGATION", target, request_id=request_id):
+        stopped = service.issue_station_command("STOP_IRRIGATION", target, request_id=request_id)
+        _audit_menu(state, "stop", target, stopped, request_id=request_id)
+        if stopped:
             logger.info("STOP accepted for station %s (request %s)", target, request_id)
         else:
             logger.warning("STOP refused for station %s (request %s)", target, request_id)

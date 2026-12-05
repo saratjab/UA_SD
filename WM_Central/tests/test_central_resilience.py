@@ -1,11 +1,3 @@
-"""Central side of the Release 1 resilience fixes.
-
-- the Monitor's life message (WS_HEARTBEAT) is answered, and its absence marks
-  the WS Disconnected;
-- a restarted Central tells every FO it is alive (CENTRAL_HEARTBEAT) and
-  answers IRRIGATION_STATUS_REQUEST so the FO learns what happened to the
-  irrigation it started while Central was down.
-"""
 from __future__ import annotations
 
 import socket
@@ -20,7 +12,7 @@ from WM_Central.models import IrrigationStatus, StationStatus
 from WM_Central.socket_server import CentralSocketServer
 from WM_Central.state_manager import StateManager
 
-from .helpers import DatabaseTestCase, wait_until
+from .helpers import DatabaseTestCase, authenticate_socket, wait_until, connect_station
 from .test_kafka_service import FakePublisher
 
 
@@ -36,8 +28,8 @@ class MonitorHeartbeatTests(DatabaseTestCase):
     def registered(self) -> socket.socket:
         sock = socket.create_connection(("127.0.0.1", self.server.port), timeout=3.0)
         self.addCleanup(sock.close)
-        protocol.send_message(sock, protocol.register_ws_message("WS_001", "North Garden"))
-        self.assertEqual(protocol.receive_message(sock)["type"], protocol.REGISTER_ACK)
+        credential = self.enroll("WS_001", "North Garden")
+        self.assertEqual(authenticate_socket(sock, "WS_001", credential)["type"], protocol.AUTH_OK)
         return sock
 
     def test_heartbeat_is_acknowledged_and_keeps_the_station_connected(self) -> None:
@@ -60,7 +52,7 @@ class MonitorHeartbeatTests(DatabaseTestCase):
     def test_older_monitor_without_heartbeats_stays_connected(self) -> None:
         self.registered()
         import time
-        time.sleep(1.0)  # well past the 0.4 s heartbeat timeout
+        time.sleep(1.0)
         self.assertEqual(self.state.status_of("WS_001"), StationStatus.AVAILABLE)
 
     def test_heartbeat_before_registration_is_refused(self) -> None:
@@ -75,7 +67,7 @@ class CentralRecoveryTests(DatabaseTestCase):
         super().setUp()
         self.feed = reset_feed()
         self.state = StateManager(self.db)
-        self.state.register("WS_001", "North", object())
+        connect_station(self.state, "WS_001", "North", object())
         self.publisher = FakePublisher()
         self.service = CentralKafkaService(self.db, self.state, self.publisher)
 
@@ -117,7 +109,6 @@ class CentralRecoveryTests(DatabaseTestCase):
         self.assertEqual(reply[0]["payload"]["end_reason"], "TIME_LIMIT")
         self.assertEqual(reply[0]["payload"]["accumulated_volume_liters"], 2.0)
         self.assertTrue(reply[0]["payload"]["resync"])
-        # A second question gets a second answer (not dropped as a duplicate).
         self.service.handle_irrigation_status_request(self.status_request("req-1", "query-2"))
         self.assertEqual(len(self.operator_events()), before + 2)
 

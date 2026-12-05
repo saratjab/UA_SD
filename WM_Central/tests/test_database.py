@@ -6,6 +6,7 @@ import threading
 import unittest
 from pathlib import Path
 
+from common import security
 from WM_Central.models import (
     AdminState,
     DenyReason,
@@ -65,7 +66,7 @@ class SchemaTests(DatabaseTestCase):
                 self.assertEqual(preserved_denial.deny_reason, DenyReason.ENGINE_BLOCKED)
                 self.assertTrue(migrated.reject_authorized_irrigation("legacy", DenyReason.ENGINE_FAILED))
                 migrated.add_operator("OP_002")
-                migrated.register_station("WS_002", "South")
+                migrated.registry_register("WS_002", "South", iterations=1000)
                 migrated.record_irrigation_request("monitor-down", "WS_002", "OP_002", 3)
                 self.assertTrue(migrated.reject_authorized_irrigation("monitor-down", DenyReason.MONITOR_UNAVAILABLE))
             finally:
@@ -85,40 +86,61 @@ class OperatorTests(DatabaseTestCase):
 
 
 class StationTests(DatabaseTestCase):
-    def test_enroll_new_station(self) -> None:
-        result = self.db.register_station("WS_001", "North Garden")
-        self.assertTrue(result.ok and result.enrolled)
+    def test_registry_registers_a_new_station_and_issues_a_credential(self) -> None:
+        result = self.db.registry_register("WS_001", "North Garden", iterations=1000)
+        self.assertTrue(result.ok and result.created)
         self.assertEqual(result.station.admin_state, AdminState.ACTIVE)
         self.assertEqual(result.station.location, "North Garden")
+        self.assertTrue(result.credential and len(result.credential) >= 40)
+        self.assertTrue(self.db.is_registered("WS_001"))
+
+    def test_only_a_verifier_is_stored_never_the_credential(self) -> None:
+        credential = self.enroll()
+        stored = self.db.get_credential("WS_001")
+        self.assertNotIn(credential.encode(), stored.verifier)
+        self.assertEqual(len(stored.verifier), 32)
+        self.assertTrue(security.credential_matches(credential, stored.salt, stored.verifier, stored.iterations))
+        with self.db.transaction() as conn:
+            dump = "\n".join(conn.iterdump())
+        self.assertNotIn(credential, dump)
+
+    def test_registering_twice_is_refused(self) -> None:
+        self.enroll()
+        self.assertEqual(self.db.registry_register("WS_001", "Other", iterations=1000).reason, "already_registered")
 
     def test_new_station_without_location_is_rejected(self) -> None:
-        for location in (None, "", "   "):
+        for location in (None, "", "   ", "x" * 200, "bad\nline"):
             with self.subTest(location=location):
-                result = self.db.register_station("WS_001", location)
+                result = self.db.registry_register("WS_001", location, iterations=1000)
                 self.assertFalse(result.ok)
-                self.assertEqual(result.reason, "missing_location")
+                self.assertEqual(result.reason, "invalid_location")
         self.assertIsNone(self.db.get_station("WS_001"))
 
     def test_invalid_ids_are_rejected(self) -> None:
-        for ws_id in ("", "   ", "X" * 65):
+        for ws_id in ("", "   ", "X" * 65, " WS_001", "WS 1", "WS_1;DROP"):
             with self.subTest(ws_id=ws_id):
-                self.assertEqual(self.db.register_station(ws_id, "Park").reason, "invalid_ws_id")
+                self.assertEqual(self.db.registry_register(ws_id, "Park", iterations=1000).reason, "invalid_ws_id")
 
-    def test_known_station_authenticates_without_location(self) -> None:
+    def test_unregistered_station_cannot_authenticate(self) -> None:
+        self.assertEqual(self.db.authenticated_station("WS_001").reason, "not_registered")
+        self.assertIsNone(self.db.get_station("WS_001"))
+
+    def test_registered_station_authenticates(self) -> None:
         self.enroll()
-        result = self.db.register_station("WS_001", None)
+        result = self.db.authenticated_station("WS_001")
         self.assertTrue(result.ok)
-        self.assertFalse(result.enrolled)
         self.assertEqual(result.station.location, "North Garden")
+        self.assertIsNotNone(result.station.last_seen_at)
 
-    def test_location_is_refreshed_when_it_changes(self) -> None:
+    def test_location_update_and_unregister(self) -> None:
         self.enroll()
-        result = self.db.register_station("WS_001", "South Park")
-        self.assertEqual(result.station.location, "South Park")
-
-    def test_ids_are_trimmed(self) -> None:
-        self.db.register_station("  WS_001 ", " Rose Garden ")
-        self.assertEqual(self.db.get_station("WS_001").location, "Rose Garden")
+        self.assertEqual(self.db.registry_update_location("WS_001", "South Park").station.location, "South Park")
+        self.assertTrue(self.db.registry_unregister("WS_001"))
+        self.assertFalse(self.db.is_registered("WS_001"))
+        self.assertIsNotNone(self.db.get_station("WS_001"))
+        self.assertEqual(self.db.authenticated_station("WS_001").reason, "not_registered")
+        self.assertFalse(self.db.registry_unregister("WS_001"))
+        self.assertTrue(self.db.registry_register("WS_001", "Again", iterations=1000).ok)
 
     def test_block_and_activate(self) -> None:
         self.enroll()
@@ -132,7 +154,7 @@ class StationTests(DatabaseTestCase):
     def test_block_survives_reconnect(self) -> None:
         self.enroll()
         self.db.set_admin_state("WS_001", AdminState.BLOCKED)
-        self.db.register_station("WS_001", None)
+        self.db.authenticated_station("WS_001")
         self.assertEqual(self.db.get_station("WS_001").admin_state, AdminState.BLOCKED)
 
 
@@ -238,7 +260,6 @@ class IrrigationTests(DatabaseTestCase):
             self.request("r1", operator="OP_999")
 
     def test_concurrent_requests_authorize_exactly_one(self) -> None:
-        """The race the ADR promises is safe: many threads, one winner."""
         results: list[IrrigationStatus] = []
         lock = threading.Lock()
         barrier = threading.Barrier(8)
@@ -277,7 +298,6 @@ class OutboxTests(DatabaseTestCase):
         self.assertIn("ix_outbox_pending", plan)
 
     def test_pending_messages_keep_insertion_order_within_the_same_second(self) -> None:
-        """Random message IDs must never reorder BLOCK/ACTIVATE for one station."""
         import uuid
 
         expected = []

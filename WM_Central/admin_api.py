@@ -19,6 +19,7 @@ from common.event_panel import events_payload
 from common.event_panel import feed
 from common.web_console import STREAM_HEADERS, parse_after, render_page, run_stream, security_headers, static_assets
 
+from .audit import ADMIN, SECURITY, Actor
 from .database import CENTRAL_OPERATOR_ID
 from .models import IrrigationStatus, StationStatus
 
@@ -28,12 +29,12 @@ MAX_REQUEST_BYTES = 16 * 1024
 MAX_CONCURRENT_ADMIN_REQUESTS = 32
 RECENT_IRRIGATIONS_LIMIT = 50
 MAX_ADMIN_STREAMS = 8
+AUDIT_PANEL_LIMIT = 60
 _ASSETS = static_assets()
 
 
 class AdminConflict(Exception):
-    """An authenticated command conflicts with current Central business state."""
-
+    pass
 
 class _BoundedHTTPServer(ThreadingHTTPServer):
     request_queue_size = 64
@@ -61,8 +62,6 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
 
 
 class CentralAdminServer:
-    """Threaded admin HTTP server. No token is generated or defaulted here."""
-
     def __init__(
         self,
         host: str,
@@ -72,6 +71,7 @@ class CentralAdminServer:
         service: Any,
         *,
         require_forwarded_https: bool = False,
+        read_token: str | None = None,
     ) -> None:
         if not token:
             raise ValueError("CENTRAL_ADMIN_TOKEN is required to enable Central admin HTTP")
@@ -79,6 +79,7 @@ class CentralAdminServer:
             raise ValueError("Central admin port must be between 0 and 65535")
         self.host, self.port = host, port
         self._token = token
+        self._read_token = read_token or None
         self._state, self._service = state, service
         self._require_forwarded_https = require_forwarded_https
         self._stopping = threading.Event()
@@ -124,7 +125,24 @@ def _handler_type(owner: CentralAdminServer) -> type[BaseHTTPRequestHandler]:
             self.request.settimeout(10.0)
             super().setup()
 
+        def _api(self, method: str) -> bool:
+            if not urlsplit(self.path).path.startswith("/api/"):
+                return False
+            from . import api_central
+            api_central.handle(owner, self, method)
+            return True
+
+        def do_PUT(self) -> None:
+            if not self._api("PUT"):
+                self._reply(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method_not_allowed"})
+
+        def do_DELETE(self) -> None:
+            if not self._api("DELETE"):
+                self._reply(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method_not_allowed"})
+
         def do_GET(self) -> None:
+            if self._api("GET"):
+                return
             parts = urlsplit(self.path)
             if parts.path == "/panel":
                 self._reply_panel()
@@ -143,6 +161,8 @@ def _handler_type(owner: CentralAdminServer) -> type[BaseHTTPRequestHandler]:
                 "/v1/stations": lambda: {"stations": _station_rows(owner)},
                 "/v1/irrigations": lambda: _irrigation_rows(owner, query),
                 "/v1/overview": lambda: _overview(owner),
+                "/v1/audit": lambda: _audit_rows(owner, query),
+                "/v1/audit/verify": lambda: owner._service.db.audit.verify(),
             }
             route = routes.get(parts.path)
             if route is None:
@@ -157,22 +177,29 @@ def _handler_type(owner: CentralAdminServer) -> type[BaseHTTPRequestHandler]:
                 self._reply(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal_error"})
 
         def do_POST(self) -> None:
+            if self._api("POST"):
+                return
             if not self._authorize():
                 return
             if self.path != "/v1/control":
                 self._reply(HTTPStatus.NOT_FOUND, {"error": "not_found"})
                 return
+            command: dict[str, Any] = {}
             try:
                 command = self._read_command()
                 idempotency_key = self._idempotency_key()
-                response, status = _execute_command(owner, command, idempotency_key)
+                response, status = _execute_command(owner, command, idempotency_key, self._actor())
                 self._reply(status, response)
+                self._audit_command(command, status, results=response.get("results"))
             except ValueError as exc:
                 self._reply(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                self._audit_command(command, HTTPStatus.BAD_REQUEST, error=str(exc))
             except LookupError as exc:
                 self._reply(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                self._audit_command(command, HTTPStatus.NOT_FOUND, error=str(exc))
             except AdminConflict as exc:
                 self._reply(HTTPStatus.CONFLICT, {"error": str(exc)})
+                self._audit_command(command, HTTPStatus.CONFLICT, error=str(exc))
             except TimeoutError:
                 self._reply(HTTPStatus.REQUEST_TIMEOUT, {"error": "request_timeout"})
             except Exception:
@@ -190,8 +217,30 @@ def _handler_type(owner: CentralAdminServer) -> type[BaseHTTPRequestHandler]:
             )
             if not valid:
                 self._reply(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                path = urlsplit(self.path).path
+                if path.startswith("/v1/"): 
+                    owner._state.audit(SECURITY, "ADMIN_UNAUTHORIZED", "FAILURE", actor=self._actor(None),
+                                       method=self.command, path=path,
+                                       reason="missing token" if not supplied else "wrong token")
                 return False
             return True
+
+        def _client_ip(self) -> str:
+            forwarded = self.headers.get("X-Forwarded-For", "")
+            if owner._require_forwarded_https and forwarded:
+                return forwarded.split(",")[0].strip()
+            return self.client_address[0]
+
+        def _actor(self, who: str | None = "admin-panel") -> Actor:
+            return Actor("ADMIN", who, self._client_ip())
+
+        def _audit_command(self, command: dict[str, Any], status: HTTPStatus, **details: Any) -> None:
+            station = command.get("station_id") if isinstance(command.get("station_id"), str) else None
+            owner._state.audit(ADMIN, "ADMIN_COMMAND", "SUCCESS" if status == HTTPStatus.OK else "FAILURE",
+                               actor=self._actor(), ws_id=station if station and station.lower() != "all" else None,
+                               command=command.get("action"), station_id=station, http_status=int(status),
+                               duration_seconds=command.get("duration_seconds"),
+                               target_volume_liters=command.get("target_volume_liters"), **details)
 
         def _read_command(self) -> dict[str, Any]:
             if self.headers.get("Transfer-Encoding"):
@@ -319,7 +368,6 @@ def _parse_time(value: str | None) -> datetime | None:
 
 
 def _irrigation_row(owner: CentralAdminServer, record: Any, views: dict[str, Any]) -> dict[str, Any]:
-    """One irrigation for the panel, with live telemetry while it is running."""
     live = record.status in (IrrigationStatus.AUTHORIZED, IrrigationStatus.WATERING)
     elapsed, volume, flow = record.duration_s, record.total_volume_l, None
     if live:
@@ -369,6 +417,7 @@ def _station_rows(owner: CentralAdminServer) -> list[dict[str, Any]]:
             "fault": view.fault,
             "request_id": irrigation.request_id if irrigation else None,
             "irrigation": _irrigation_row(owner, irrigation, by_id) if irrigation else None,
+            "key": owner._state.key_info(view.ws_id),
         })
     return rows
 
@@ -415,19 +464,33 @@ def _overview(owner: CentralAdminServer) -> dict[str, Any]:
 
 
 def _console_state(owner: CentralAdminServer) -> dict[str, Any]:
-    """Everything the Central page shows, pushed over its live stream."""
     return {
         "overview": _overview(owner),
         "stations": _station_rows(owner),
         "irrigations": _irrigation_rows(owner, {}),
+        "audit": {"recent": owner._service.db.audit.query(limit=AUDIT_PANEL_LIMIT),
+                  "counts": owner._service.db.audit.counts()},
     }
 
 
-def _execute_command(owner: CentralAdminServer, body: dict[str, Any], idempotency_key: str) -> tuple[dict[str, Any], HTTPStatus]:
+def _audit_rows(owner: CentralAdminServer, query: dict[str, str]) -> dict[str, Any]:
+    try:
+        limit = int(query.get("limit", "100"))
+        after = int(query["after"]) if "after" in query else None
+    except ValueError as exc:
+        raise ValueError("limit and after must be whole numbers") from exc
+    log = owner._service.db.audit
+    return {"entries": log.query(limit=limit, after=after, ws_id=query.get("ws_id"), category=query.get("category"),
+                                 outcome=query.get("outcome"), action=query.get("action")),
+            "counts": log.counts()}
+
+
+def _execute_command(owner: CentralAdminServer, body: dict[str, Any], idempotency_key: str,
+                     actor: Actor | None = None) -> tuple[dict[str, Any], HTTPStatus]:
     action = body.get("action")
     station_selector = body.get("station_id")
-    if not isinstance(action, str) or action not in {"start", "block", "activate", "stop"}:
-        raise ValueError("action must be start, block, activate, or stop")
+    if not isinstance(action, str) or action not in {"start", "block", "activate", "stop", "restore_keys"}:
+        raise ValueError("action must be start, block, activate, stop, or restore_keys")
     if not isinstance(station_selector, str) or not station_selector.strip():
         raise ValueError("station_id must be a registered ID or 'all'")
     station_selector = station_selector.strip()
@@ -449,6 +512,17 @@ def _execute_command(owner: CentralAdminServer, body: dict[str, Any], idempotenc
         raise ValueError(f"unknown field(s): {', '.join(sorted(unknown))}")
 
     results: list[dict[str, Any]] = []
+    if action == "restore_keys":
+        if all_stations:
+            raise ValueError("restore_keys works on one station at a time")
+        ws_id = targets[0]
+        revoked = owner._state.restore_keys(ws_id, actor=actor)
+        if revoked is None:
+            raise AdminConflict("this station has no active encryption key")
+        feed().record("LOCAL", f"WM_WS_M {ws_id}", "KEYS_RESTORED", ws_id=ws_id,
+                      detail=f"key v{revoked} revoked by the admin panel; station offline until it authenticates again")
+        return {"results": [{"station_id": ws_id, "accepted": True, "revoked_key_version": revoked}]}, HTTPStatus.OK
+
     if action == "start":
         duration, target = body.get("duration_seconds"), body.get("target_volume_liters")
         if duration is not None and target is not None:
@@ -516,7 +590,6 @@ STATUS_ANSI = {
 
 
 def format_status_response(value: dict[str, Any], *, color: bool | None = None) -> str:
-    """Human-readable status for the standalone interactive admin client."""
     if color is None:
         color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
     color = bool(color) and "NO_COLOR" not in os.environ

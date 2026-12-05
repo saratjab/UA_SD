@@ -10,11 +10,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from common.kafka_contract import (ACTIVATION_REQUESTS, CENTRAL_HEARTBEAT, CENTRAL_OPERATOR_ID, COMMAND_REJECTION_REASONS,
-                                   IRRIGATION_STATUS_REQUEST, OPERATOR_EVENTS, RESERVED_OPERATOR_IDS, WS_COMMANDS,
+                                   IRRIGATION_STATUS_REQUEST, LOCAL_OPERATOR_ID, OPERATOR_EVENTS, RESERVED_OPERATOR_IDS, WS_COMMANDS,
                                    WS_EVENTS, MessageValidationError, decode, envelope, message_key, utc_timestamp)
 from common.event_panel import describe, feed
 from common.kafka_transport import KafkaPublisher, KafkaWorker
+from common.message_crypto import MessageCipher, NoStationKey, UndecryptableMessage
 
+from . import audit
+from .audit import Actor
 from .database import Database
 from .models import DenyReason, EndReason, IrrigationRecord, IrrigationStatus, StationStatus
 from .state_manager import StateManager
@@ -32,19 +35,14 @@ class LatestTelemetry:
 
 
 class CentralKafkaService:
-    """Consumes FO requests/Engine facts and publishes commands/operator events.
-
-    Consumers commit only after this service returns successfully.  SQLite's unique
-    request id and idempotent transitions make an at-least-once Kafka delivery safe.
-    """
     AUTHORIZATION_TIMEOUT_SECONDS = 90.0
-    # An activation request that waited longer than this in Kafka (e.g. sent
-    # while WM_Central was down) is denied instead of started late.
     ACTIVATION_REQUEST_TTL_SECONDS = 60.0
     HEARTBEAT_INTERVAL_SECONDS = 2.0
 
-    def __init__(self, db: Database, state: StateManager, publisher: KafkaPublisher) -> None:
+    def __init__(self, db: Database, state: StateManager, publisher: KafkaPublisher,
+                 cipher: MessageCipher | None = None) -> None:
         self.db, self.state, self.publisher = db, state, publisher
+        self.cipher = cipher if cipher is not None else getattr(publisher, "cipher", None)
         self.latest_telemetry: dict[str, LatestTelemetry] = {}
         self.started_at = utc_timestamp()
         self._outbox_flush_lock = threading.Lock()
@@ -58,14 +56,6 @@ class CentralKafkaService:
     }
 
     def _central_termination_outgoing(self, record: IrrigationRecord) -> list[tuple[str, str, str | None, dict[str, Any]]]:
-        """Messages for an irrigation CENTRAL ended itself (leak, block, disconnect).
-
-        The Engine must stop even if its Monitor link is still up; BLOCK_WS
-        already stops it, so only the other reasons need STOP_IRRIGATION. The
-        operator gets the final summary now instead of waiting for an Engine
-        completion that may never come. Its identity equals the Engine-driven
-        completion's, so the operator is notified exactly once.
-        """
         rows = []
         if record.end_reason is not EndReason.BLOCKED:
             rows.append(self._outgoing(WS_COMMANDS, "STOP_IRRIGATION", {}, f"central-stop:{record.request_id}",
@@ -86,14 +76,35 @@ class CentralKafkaService:
 
     def flush_outbox(self) -> None:
         with self._outbox_flush_lock:
+            keyless: set[str] = set()
             for message_id, topic, key, message in self.db.pending_outgoing():
+                ws_id = message.get("ws_id")
+                if ws_id in keyless:
+                    continue
                 try:
                     self.publisher.publish(topic, message, key=key)
                     self.db.mark_outgoing_delivered(message_id)
+                except NoStationKey as exc:
+                    LOGGER.warning("Outbox message for %s held back: %s", exc.ws_id, exc)
+                    keyless.add(ws_id)
+                    continue
                 except Exception:
                     LOGGER.exception("Central outbox item remains pending message_id=%s", message_id)
                     break
                 self._record_out(topic, message)
+
+    def _open(self, topic: str, raw: bytes) -> dict[str, Any] | None:
+        if self.cipher is None:
+            return decode(raw)
+        try:
+            return self.cipher.open_bytes(topic, raw)
+        except UndecryptableMessage as exc:
+            LOGGER.warning("SECURITY: rejected %s message from station %s: %s", topic, exc.ws_id, exc.reason)
+            feed().record("IN", f"WM_WS_E {exc.ws_id or '?'}", "MESSAGE_REJECTED", ws_id=exc.ws_id,
+                          detail=f"{exc.reason}" + (f" (key v{exc.key_version})" if exc.key_version else ""))
+            self.db.audit.record(audit.SECURITY, "MESSAGE_REJECTED", "ALERT", actor=Actor("WS", exc.ws_id),
+                                 ws_id=exc.ws_id, topic=topic, reason=exc.reason, key_version=exc.key_version)
+            return None
 
     @staticmethod
     def _peer(topic: str, message: dict[str, Any]) -> str:
@@ -118,8 +129,6 @@ class CentralKafkaService:
         return (message_id, topic, key, message)
 
     def activation_worker(self, bootstrap: str, consumer: Any | None = None) -> KafkaWorker:
-        # Static membership: a restarted Central takes its partitions back at
-        # once instead of waiting ~45 s for the crashed member's session to expire.
         return KafkaWorker(bootstrap, "wm-central-activation-v1", [ACTIVATION_REQUESTS], self.handle_activation_bytes,
                            consumer, group_instance_id="wm-central-activation-instance")
 
@@ -129,10 +138,13 @@ class CentralKafkaService:
 
     def handle_activation_bytes(self, raw: bytes) -> bool:
         try:
-            message = decode(raw)
+            message = self._open(ACTIVATION_REQUESTS, raw)
+            if message is None:
+                return True
             feed().record("IN", f"WM_FO {message.get('operator_id', '')}".strip(), message["event_type"],
                           ws_id=message.get("ws_id"), request_id=message.get("request_id"),
                           detail=describe(message["payload"]))
+            self._touch_operator(message)
             if message["event_type"] == "AVAILABLE_STATIONS_REQUEST":
                 self.handle_available_stations_request(message)
             elif message["event_type"] == IRRIGATION_STATUS_REQUEST:
@@ -145,7 +157,6 @@ class CentralKafkaService:
             return True
 
     def handle_available_stations_request(self, message: dict[str, Any]) -> None:
-        """Return a current, Central-sourced list to one active operator."""
         if message.get("event_type") != "AVAILABLE_STATIONS_REQUEST":
             raise MessageValidationError("unsupported station discovery event_type")
         self._require(message, "operator_id", "request_id")
@@ -177,11 +188,6 @@ class CentralKafkaService:
         self.flush_outbox()
 
     def publish_heartbeat(self) -> bool:
-        """Life signal for every FO: "WM_Central is up" (best effort, not stored).
-
-        ``central_started_at`` changes when Central restarts, so an FO notices a
-        restart even when the outage was shorter than its heartbeat timeout.
-        """
         message = envelope(CENTRAL_HEARTBEAT,
                            {"central_started_at": self.started_at,
                             "interval_seconds": self.HEARTBEAT_INTERVAL_SECONDS},
@@ -196,12 +202,7 @@ class CentralKafkaService:
     }
 
     def handle_irrigation_status_request(self, message: dict[str, Any]) -> None:
-        """An FO asks what happened to one of its requests (after a Central outage).
 
-        Answers from the SQLite record: the final summary if it ended, its
-        current state if it is still live, or UNKNOWN. Each answer has its own
-        identity so the outbox never drops it as a duplicate of an earlier one.
-        """
         self._require(message, "operator_id", "request_id")
         payload = message["payload"]
         target = payload.get("target_request_id")
@@ -266,9 +267,11 @@ class CentralKafkaService:
         mode_payload = ({"duration_seconds": int(duration)} if has_duration else
                         {"target_volume_liters": float(target_volume)} if has_target else {})
         ws_id, operator_id, request_id = message["ws_id"], message["operator_id"], message["request_id"]
+        requester = self._requester(message)
         operator = self.db.get_operator(operator_id)
         station = self.db.get_station(ws_id)
         if operator is None or station is None:
+            self._audit_activation(requester, ws_id, request_id, "DENIED", "UNKNOWN_OPERATOR_OR_STATION", mode_payload)
             self._notify(operator_id, request_id, ws_id, "ACTIVATION_DENIED", {"reason": "UNKNOWN_OPERATOR_OR_STATION"})
             return
         existing = self.db.get_irrigation(request_id)
@@ -290,6 +293,7 @@ class CentralKafkaService:
             feed().record("LOCAL", f"WM_FO {operator_id}", "ACTIVATION_EXPIRED", ws_id=ws_id, request_id=request_id,
                           detail=f"request waited {age:.0f} s while WM_Central was unavailable; not started late")
             self._notify(operator_id, request_id, ws_id, "ACTIVATION_DENIED", {"reason": "REQUEST_EXPIRED"})
+            self._audit_activation(requester, ws_id, request_id, "DENIED", "REQUEST_EXPIRED", mode_payload)
             return
         with self.state.exclusive():
             reason = None
@@ -309,14 +313,44 @@ class CentralKafkaService:
                 ])
             denied_outgoing = [self._outgoing(OPERATOR_EVENTS, "ACTIVATION_DENIED", {"reason": (reason or DenyReason.WS_BUSY).value}, f"denied:{request_id}", operator_id=operator_id, ws_id=ws_id, request_id=request_id, key=operator_id)]
             record = self.db.record_irrigation_request(request_id, ws_id, operator_id, int(duration) if has_duration else None, reason, outgoing, denied_outgoing, float(target_volume) if has_target else None)
+        self._audit_activation(requester, ws_id, request_id, record.status.value,
+                               record.deny_reason.value if record.deny_reason else None, mode_payload)
         if record.status is IrrigationStatus.DENIED:
             self.flush_outbox()
             return
         self.flush_outbox()
 
+    def _touch_operator(self, message: dict[str, Any]) -> None:
+        operator_id = message.get("operator_id")
+        if not isinstance(operator_id, str) or operator_id in {LOCAL_OPERATOR_ID, CENTRAL_OPERATOR_ID}:
+            return
+        ip = message.get("source_ip") if isinstance(message.get("source_ip"), str) else None
+        try:
+            self.db.touch_operator(operator_id, ip)
+        except Exception:
+            LOGGER.exception("Could not record when operator %s was last seen", operator_id)
+
+    @staticmethod
+    def _requester(message: dict[str, Any]) -> Actor:
+        operator_id = message.get("operator_id")
+        ip = message.get("source_ip") if isinstance(message.get("source_ip"), str) else None
+        if operator_id == LOCAL_OPERATOR_ID:
+            return Actor("WS", f"{message.get('ws_id')} (local menu)", ip)
+        if operator_id == CENTRAL_OPERATOR_ID:
+            return Actor("ADMIN", CENTRAL_OPERATOR_ID, ip)
+        return Actor("FO", operator_id if isinstance(operator_id, str) else None, ip)
+
+    def _audit_activation(self, requester: Actor, ws_id: str, request_id: str, decision: str,
+                          reason: str | None, mode: dict[str, Any]) -> None:
+        self.db.audit.record(audit.IRRIGATION, "IRRIGATION_REQUESTED",
+                             "SUCCESS" if decision == "AUTHORIZED" else "FAILURE", actor=requester, ws_id=ws_id,
+                             request_id=request_id, decision=decision, reason=reason, **mode)
+
     def handle_engine_bytes(self, raw: bytes) -> bool:
         try:
-            message = decode(raw)
+            message = self._open(WS_EVENTS, raw)
+            if message is None:
+                return True
             feed().record("IN", f"WM_WS_E {message.get('ws_id', '')}".strip(), message["event_type"],
                           ws_id=message.get("ws_id"), request_id=message.get("request_id"),
                           detail=describe(message["payload"]))
@@ -333,8 +367,6 @@ class CentralKafkaService:
             operator_id = message.get("operator_id")
             if (record is None and event_type == "IRRIGATION_COMPLETED" and isinstance(operator_id, str)
                     and operator_id and operator_id not in RESERVED_OPERATOR_IDS):
-                # Safety net: never lose an operator's final summary, even if this
-                # Central has no record of the request (e.g. a database restore).
                 LOGGER.warning("Relaying final summary of unknown request %s to %s", request_id, operator_id)
                 feed().record("LOCAL", f"WM_FO {operator_id}", "COMPLETION_RELAYED", ws_id=ws_id,
                               request_id=request_id, detail="no Central record; Engine summary forwarded to the operator")
@@ -344,7 +376,11 @@ class CentralKafkaService:
                 self.flush_outbox()
                 return
             LOGGER.warning("Ignoring event for unknown/mismatched request %s", request_id); return
+        engine = Actor("WS", ws_id, message.get("source_ip") if isinstance(message.get("source_ip"), str) else None)
         if event_type == "IRRIGATION_STARTED":
+            if record.status is IrrigationStatus.AUTHORIZED:
+                self.db.audit.record(audit.IRRIGATION, "IRRIGATION_STARTED", "INFO", actor=engine, ws_id=ws_id,
+                                     request_id=request_id, operator_id=record.operator_id)
             outgoing = [self._outgoing(OPERATOR_EVENTS, "IRRIGATION_STARTED", {}, f"started:{request_id}", operator_id=record.operator_id, ws_id=ws_id, request_id=request_id, key=record.operator_id)] if record.operator_id else []
             self.db.mark_irrigation_started(request_id, message["timestamp"], outgoing)
             self.flush_outbox()
@@ -359,6 +395,12 @@ class CentralKafkaService:
             duration, volume = self._number(payload, "duration_seconds"), self._number(payload, "accumulated_volume_liters")
             outgoing = [self._outgoing(OPERATOR_EVENTS, "IRRIGATION_COMPLETED", payload, f"completed:{request_id}", operator_id=record.operator_id, ws_id=ws_id, request_id=request_id, key=record.operator_id)] if record.operator_id else []
             changed = self.db.end_irrigation(request_id, reason, duration_s=duration, total_volume_l=volume, ended_at=message["timestamp"], outgoing=outgoing)
+            if changed or record.status is not IrrigationStatus.ENDED:
+                self.db.audit.record(audit.IRRIGATION, "IRRIGATION_COMPLETED",
+                                     "ALERT" if reason is EndReason.LEAK else "INFO", actor=engine, ws_id=ws_id,
+                                     request_id=request_id, operator_id=record.operator_id,
+                                     end_reason=payload.get("end_reason"), duration_seconds=duration,
+                                     volume_liters=volume)
             if changed:
                 self.state.update_telemetry(ws_id, 0.0, volume)
             else:
@@ -379,11 +421,12 @@ class CentralKafkaService:
                 raise MessageValidationError("invalid command rejection reason")
             outgoing = [self._outgoing(OPERATOR_EVENTS, "COMMAND_REJECTED", payload, f"rejected:{request_id}", operator_id=record.operator_id, ws_id=ws_id, request_id=request_id, key=record.operator_id)] if record.operator_id else []
             self.db.reject_authorized_irrigation(request_id, reason, outgoing)
+            self.db.audit.record(audit.IRRIGATION, "COMMAND_REJECTED", "FAILURE", actor=engine, ws_id=ws_id,
+                                 request_id=request_id, reason=payload.get("reason"))
             self.flush_outbox()
         else: raise MessageValidationError("unsupported Engine event_type")
 
     def expire_stale_authorizations(self, now: datetime | None = None) -> int:
-        """Release stations whose START was never answered by the Engine."""
         def notify(record: IrrigationRecord) -> list[tuple[str, str, str | None, dict[str, Any]]]:
             LOGGER.warning("START for request %s on %s timed out; request denied", record.request_id, record.ws_id)
             if not record.operator_id:
@@ -421,7 +464,6 @@ class CentralKafkaService:
 
     def start_irrigation(self, ws_id: str, duration_seconds: int | None, operator_id: str,
                          target_volume_liters: float | None = None, *, request_id: str | None = None) -> str:
-        """Submit a CENTRAL request through the same validation and contract as FO."""
         request_id = request_id or str(uuid4())
         payload = ({"duration_seconds": duration_seconds} if duration_seconds is not None else
                    {"target_volume_liters": target_volume_liters} if target_volume_liters is not None else {})

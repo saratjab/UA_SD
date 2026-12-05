@@ -12,7 +12,7 @@ from WM_Central.models import StationStatus
 from WM_Central.models import IrrigationStatus, StationStatus
 from WM_Central.state_manager import StateManager
 
-from .helpers import DatabaseTestCase
+from .helpers import DatabaseTestCase, connect_station
 
 
 class Publisher:
@@ -31,11 +31,20 @@ class ControlAndMonitoringTests(DatabaseTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.state = StateManager(self.db)
-        self.state.register("WS_001", "North", object())
-        self.state.register("WS_002", "South", object())
+        connect_station(self.state, "WS_001", "North", object())
+        connect_station(self.state, "WS_002", "South", object())
         self.publisher = Publisher()
         self.service = CentralKafkaService(self.db, self.state, self.publisher)
         self.log = logging.getLogger("central-test")
+
+    def test_menu_option_10_restores_the_keys_of_one_station(self) -> None:
+        self.db.issue_station_key("WS_001")
+        with self.assertLogs("central-test", level="WARNING"):
+            self.assertTrue(execute_menu_choice("10", self.state, self.service, self.log, input_fn=lambda _p: "WS_001"))
+        self.assertEqual(self.db.station_key_info("WS_001")["state"], "REVOKED")
+        with self.assertLogs("central-test", level="WARNING") as captured:
+            execute_menu_choice("10", self.state, self.service, self.log, input_fn=lambda _p: "WS_001")
+        self.assertIn("no active encryption key", "\n".join(captured.output))
 
     def test_station_selection_resolves_single_and_all(self) -> None:
         self.assertEqual(select_station_ids("WS_002", self.state), ["WS_002"])
@@ -130,7 +139,7 @@ class ControlAndMonitoringTests(DatabaseTestCase):
 
     def test_numbered_menu_dispatches_status_and_rejects_invalid_input(self) -> None:
         with self.assertLogs("central-test", level="ERROR") as captured:
-            self.assertTrue(execute_menu_choice("10", self.state, self.service, self.log))
+            self.assertTrue(execute_menu_choice("12", self.state, self.service, self.log))
             self.assertTrue(execute_menu_choice("1", self.state, self.service, self.log))
         self.assertIn("Invalid menu choice", "\n".join(captured.output))
 

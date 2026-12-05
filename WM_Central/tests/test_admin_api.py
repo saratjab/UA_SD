@@ -20,7 +20,7 @@ from WM_Central.kafka_service import CentralKafkaService
 from WM_Central.socket_server import CentralSocketServer
 from WM_Central.state_manager import StateManager
 
-from .helpers import DatabaseTestCase
+from .helpers import DatabaseTestCase, connect_station
 
 
 class FakePublisher:
@@ -45,8 +45,8 @@ class CentralAdminApiTests(DatabaseTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.state = StateManager(self.db)
-        self.state.register("WS_001", "North", object())
-        self.state.register("WS_002", "South", object())
+        connect_station(self.state, "WS_001", "North", object())
+        connect_station(self.state, "WS_002", "South", object())
         self.publisher = FakePublisher()
         self.service = CentralKafkaService(self.db, self.state, self.publisher)
         self.server = CentralAdminServer("127.0.0.1", 0, "very-secret-test-token", self.state, self.service)
@@ -86,6 +86,20 @@ class CentralAdminApiTests(DatabaseTestCase):
 
     def post(self, body: dict, *, key: str | None = None) -> tuple[int, dict]:
         return self.call("POST", "/v1/control", body, idempotency_key=key or str(uuid4()))
+
+    def test_restore_keys_revokes_the_key_and_reports_key_state(self) -> None:
+        self.db.issue_station_key("WS_001")
+        code, body = self.call("GET", "/v1/stations")
+        row = next(r for r in body["stations"] if r["station_id"] == "WS_001")
+        self.assertEqual(row["key"]["state"], "ACTIVE")
+        self.assertEqual(set(row["key"]), {"state", "key_version", "issued_at", "revoked_at"}) 
+        code, body = self.post({"action": "restore_keys", "station_id": "WS_001"})
+        self.assertEqual((code, body["results"][0]["revoked_key_version"]), (200, 1))
+        self.assertEqual(self.db.station_key_info("WS_001")["state"], "REVOKED")
+        code, _ = self.post({"action": "restore_keys", "station_id": "WS_001"})
+        self.assertEqual(code, 409)
+        code, _ = self.post({"action": "restore_keys", "station_id": "all"})
+        self.assertEqual(code, 400)
 
     def test_missing_and_invalid_credentials_are_rejected_without_reflection(self) -> None:
         with self.assertLogs("wm_central.admin_api", level="INFO") as captured:
@@ -190,7 +204,7 @@ class CentralAdminApiTests(DatabaseTestCase):
         state_block = raw.split(b"event: state\ndata: ", 1)[1].split(b"\n\n", 1)[0]
         state = json.loads(state_block)
         self.assertEqual([row["station_id"] for row in state["stations"]], ["WS_001", "WS_002"])
-        self.assertEqual(set(state), {"overview", "stations", "irrigations"})
+        self.assertEqual(set(state), {"overview", "stations", "irrigations", "audit"})
 
     def test_operator_list_endpoint_is_gone(self) -> None:
         code, _body = self.call("GET", "/v1/operators")
@@ -317,7 +331,7 @@ class CentralAdminApiTests(DatabaseTestCase):
                        if topic == WS_COMMANDS and message["request_id"] == volume_record.request_id)
         self.assertEqual(command["payload"], {"target_volume_liters": 2.5})
 
-        self.state.register("WS_003", "East", object())
+        connect_station(self.state, "WS_003", "East", object())
         code, manual = self.post({"action": "start", "station_id": "WS_003"})
         self.assertEqual(code, 200)
         manual_record = self.db.get_irrigation(manual["results"][0]["request_id"])
@@ -431,7 +445,7 @@ class CentralAdminApiTests(DatabaseTestCase):
         fake_server.stop.assert_called_once()
         fake_admin_ctor.assert_called_once_with(
             "0.0.0.0", 8080, "secret-test-token", fake_state, fake_service,
-            require_forwarded_https=True,
+            require_forwarded_https=True, read_token=None,
         )
         fake_admin_ctor.return_value.start.assert_called_once()
         fake_admin_ctor.return_value.stop.assert_called_once()

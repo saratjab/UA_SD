@@ -4,12 +4,12 @@ import socket
 import unittest
 from unittest.mock import patch
 
-from common import protocol
+from common import protocol, security
 from WM_Central.models import EndReason, StationStatus
 from WM_Central.socket_server import CentralSocketServer, MonitorConnection
 from WM_Central.state_manager import StateManager
 
-from .helpers import DatabaseTestCase, wait_until
+from .helpers import DatabaseTestCase, authenticate_socket, wait_until
 
 A = StationStatus
 CLOSED = (protocol.ConnectionClosedError, ConnectionError)
@@ -37,10 +37,17 @@ class SocketServerTestCase(DatabaseTestCase):
         protocol.send_message(sock, message)
         return protocol.receive_message(sock)
 
+    def credential(self, ws_id: str = "WS_001", location: str = "North Garden") -> str:
+        cache = self.__dict__.setdefault("_credentials", {})
+        if ws_id not in cache:
+            cache[ws_id] = self.enroll(ws_id, location)
+        return cache[ws_id]
+
     def registered(self, ws_id: str = "WS_001", location: str = "North Garden") -> socket.socket:
+        credential = self.credential(ws_id, location)
         sock = self.connect()
-        reply = self.call(sock, protocol.register_ws_message(ws_id, location))
-        self.assertEqual(reply["type"], protocol.REGISTER_ACK)
+        reply = authenticate_socket(sock, ws_id, credential)
+        self.assertEqual(reply["type"], protocol.AUTH_OK)
         return sock
 
     def status(self, ws_id: str = "WS_001") -> StationStatus | None:
@@ -52,49 +59,107 @@ class SocketServerTestCase(DatabaseTestCase):
 
 
 class RegistrationTests(SocketServerTestCase):
-    def test_new_station_enrolls_and_becomes_available(self) -> None:
+    def test_registered_station_authenticates_and_becomes_available(self) -> None:
+        credential = self.credential()
+        sock = self.connect()
+        reply = authenticate_socket(sock, "WS_001", credential)
+        self.assertEqual({k: reply[k] for k in ("type", "ws_id", "location", "key_version", "cipher")},
+                         {"type": "AUTH_OK", "ws_id": "WS_001", "location": "North Garden", "key_version": 1,
+                          "cipher": "AES-256-GCM"})
+        self.assertEqual(len(security.b64d(reply["key"])), 32)
+        self.assertEqual(self.status(), A.AVAILABLE)
+
+    def test_unregistered_station_is_rejected_and_closed(self) -> None:
+        sock = self.connect()
+        reply = self.call(sock, protocol.auth_hello_message("WS_404"))
+        self.assertEqual(reply, {"type": "AUTH_FAIL", "reason": "not_registered"})
+        self.assert_closed(sock)
+        self.assertIsNone(self.status("WS_404"))
+
+    def test_release1_self_enrollment_is_refused(self) -> None:
         sock = self.connect()
         reply = self.call(sock, protocol.register_ws_message("WS_001", "North Garden"))
-        self.assertEqual(reply, {"type": "REGISTER_ACK", "ws_id": "WS_001"})
-        self.assertEqual(self.status(), A.AVAILABLE)
-        self.assertEqual(self.db.get_station("WS_001").location, "North Garden")
-
-    def test_new_station_without_location_is_rejected_and_closed(self) -> None:
-        sock = self.connect()
-        reply = self.call(sock, {"type": "REGISTER_WS", "ws_id": "WS_001"})
-        self.assertEqual(reply, {"type": "REGISTER_NACK", "reason": "missing_location"})
+        self.assertEqual(reply, {"type": "REGISTER_NACK", "reason": "registry_required"})
         self.assert_closed(sock)
-        self.assertIsNone(self.status())
+        self.assertIsNone(self.db.get_station("WS_001"))
 
-    def test_known_station_may_register_without_location(self) -> None:
-        self.enroll()
+    def test_wrong_credential_is_rejected(self) -> None:
+        self.credential()
         sock = self.connect()
-        reply = self.call(sock, {"type": "REGISTER_WS", "ws_id": "WS_001"})
-        self.assertEqual(reply["type"], "REGISTER_ACK")
-        self.assertEqual(self.status(), A.AVAILABLE)
+        reply = authenticate_socket(sock, "WS_001", "not-the-real-secret")
+        self.assertEqual(reply, {"type": "AUTH_FAIL", "reason": "bad_proof"})
+        self.assert_closed(sock)
+        self.assertNotEqual(self.status(), A.AVAILABLE)
 
-    def test_invalid_field_types_are_rejected(self) -> None:
+    def test_the_challenge_never_contains_the_secret_and_changes_every_time(self) -> None:
+        credential = self.credential()
+        nonces = set()
+        for _ in range(2):
+            sock = self.connect()
+            challenge = self.call(sock, protocol.auth_hello_message("WS_001"))
+            self.assertEqual(challenge["type"], "AUTH_CHALLENGE")
+            self.assertNotIn(credential, str(challenge))
+            nonces.add(challenge["nonce"])
+            sock.close()
+        self.assertEqual(len(nonces), 2)
+
+    def test_a_captured_proof_cannot_be_replayed_on_a_new_connection(self) -> None:
+        credential = self.credential()
+        first = self.connect()
+        challenge = self.call(first, protocol.auth_hello_message("WS_001"))
+        proof = security.proof_from_credential(credential, challenge["salt"], challenge["iterations"],
+                                               "WS_001", challenge["nonce"])
+        first.close()
+        attacker = self.connect()
+        self.call(attacker, protocol.auth_hello_message("WS_001"))
+        reply = self.call(attacker, protocol.auth_response_message("WS_001", proof))
+        self.assertEqual(reply, {"type": "AUTH_FAIL", "reason": "bad_proof"})
+
+    def test_response_without_challenge_is_refused(self) -> None:
         sock = self.connect()
-        reply = self.call(sock, {"type": "REGISTER_WS", "ws_id": 42, "location": "x"})
+        reply = self.call(sock, protocol.auth_response_message("WS_001", "x"))
+        self.assertEqual(reply, {"type": "AUTH_FAIL", "reason": "no_challenge"})
+        self.assert_closed(sock)
+
+    def test_expired_challenge_is_refused(self) -> None:
+        credential = self.credential()
+        sock = self.connect()
+        challenge = self.call(sock, protocol.auth_hello_message("WS_001"))
+        proof = security.proof_from_credential(credential, challenge["salt"], challenge["iterations"],
+                                               "WS_001", challenge["nonce"])
+        with patch("WM_Central.socket_server.time.monotonic", return_value=10**9):
+            reply = self.call(sock, protocol.auth_response_message("WS_001", proof))
+        self.assertEqual(reply, {"type": "AUTH_FAIL", "reason": "expired_challenge"})
+
+    def test_invalid_ws_id_is_rejected(self) -> None:
+        sock = self.connect()
+        reply = self.call(sock, {"type": "AUTH_HELLO", "ws_id": 42})
         self.assertEqual(reply["reason"], "invalid_ws_id")
 
-    def test_registering_twice_on_one_socket(self) -> None:
+    def test_authenticating_twice_on_one_socket(self) -> None:
         sock = self.registered()
-        again = self.call(sock, protocol.register_ws_message("WS_001", "North Garden"))
-        self.assertEqual(again["type"], "REGISTER_ACK")
-        other = self.call(sock, protocol.register_ws_message("WS_002", "East"))
-        self.assertEqual(other, {"type": "REGISTER_NACK", "reason": "already_registered"})
+        again = self.call(sock, protocol.auth_hello_message("WS_001"))
+        self.assertEqual(again, {"type": "AUTH_FAIL", "reason": "already_authenticated"})
         self.assertEqual(self.status(), A.AVAILABLE)
 
     def test_second_connection_cannot_hijack_a_connected_station(self) -> None:
         first = self.registered()
         second = self.connect()
-        reply = self.call(second, protocol.register_ws_message("WS_001", "North Garden"))
-        self.assertEqual(reply, {"type": "REGISTER_NACK", "reason": "already_connected"})
+        reply = authenticate_socket(second, "WS_001", self.credential())
+        self.assertEqual(reply, {"type": "AUTH_FAIL", "reason": "already_connected"})
         self.assert_closed(second)
         self.assertEqual(self.status(), A.AVAILABLE)
         still_served = self.call(first, protocol.fault_resolved_message("WS_001", "t"))
         self.assertEqual(still_served["type"], "FAULT_ACK")
+
+    def test_unregistering_while_connected_closes_the_session_on_next_heartbeat(self) -> None:
+        sock = self.registered()
+        self.assertEqual(self.call(sock, protocol.heartbeat_message("WS_001", 1))["type"], "HEARTBEAT_ACK")
+        self.db.registry_unregister("WS_001")
+        reply = self.call(sock, protocol.heartbeat_message("WS_001", 2))
+        self.assertEqual(reply, {"type": "NACK", "reason": "unregistered"})
+        self.assert_closed(sock)
+        self.assertTrue(wait_until(lambda: self.status() == A.DISCONNECTED))
 
     def test_silent_connection_is_closed_after_the_register_timeout(self) -> None:
         self.server.stop()

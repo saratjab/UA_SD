@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+from common.security import SecurityConfigurationError, TLSSettings, parse_bool, tls_settings_from_env
 
 
 DEFAULT_DB_PATH = "wm_central.db"
@@ -25,6 +27,12 @@ class CentralConfig:
     admin_token: str | None
     admin_require_forwarded_https: bool
     monitor_heartbeat_timeout: float = DEFAULT_MONITOR_HEARTBEAT_TIMEOUT
+    tls: TLSSettings = field(default_factory=lambda: TLSSettings(require=False))
+    registry_host: str = "0.0.0.0"
+    registry_port: int = 0
+    registry_enrollment_token: str | None = None
+    registry_behind_https_proxy: bool = False
+    api_read_token: str | None = None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -74,6 +82,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Seconds without a life message (heartbeat) before a WS is marked Disconnected "
              f"(default: $MONITOR_HEARTBEAT_TIMEOUT or {DEFAULT_MONITOR_HEARTBEAT_TIMEOUT:g})",
     )
+    parser.add_argument(
+        "--registry-host", default=os.environ.get("REGISTRY_HOST", "0.0.0.0"),
+        help="Interface for the embedded WM_Registry HTTPS API (default: $REGISTRY_HOST or 0.0.0.0)",
+    )
+    parser.add_argument(
+        "--registry-port", type=int, default=int(os.environ.get("REGISTRY_PORT", "0")),
+        help="Port for the embedded WM_Registry HTTPS API; 0 disables it (default: $REGISTRY_PORT or 0)",
+    )
     return parser
 
 
@@ -93,6 +109,19 @@ def parse_args(argv: list[str] | None = None) -> CentralConfig:
         parser.error("--monitor-heartbeat-timeout must be positive")
     if args.admin_port and not admin_token:
         parser.error("CENTRAL_ADMIN_TOKEN is required when --admin-port is enabled")
+    if not 0 <= args.registry_port <= 65535:
+        parser.error("--registry-port must be between 0 and 65535")
+    enrollment_token = os.environ.get("REGISTRY_ENROLLMENT_TOKEN") or None
+    if args.registry_port and not enrollment_token:
+        parser.error("REGISTRY_ENROLLMENT_TOKEN is required when --registry-port is enabled")
+    api_read_token = os.environ.get("API_READ_TOKEN") or None
+    if api_read_token and api_read_token == admin_token:
+        parser.error("API_READ_TOKEN must differ from CENTRAL_ADMIN_TOKEN (read-only vs admin scope)")
+    try:
+        tls = tls_settings_from_env()
+        behind_proxy = parse_bool(os.environ.get("REGISTRY_BEHIND_HTTPS_PROXY"), "REGISTRY_BEHIND_HTTPS_PROXY", False)
+    except SecurityConfigurationError as exc:
+        parser.error(str(exc))
     return CentralConfig(
         socket_host=args.socket_host,
         socket_port=args.socket_port,
@@ -106,4 +135,10 @@ def parse_args(argv: list[str] | None = None) -> CentralConfig:
         admin_token=admin_token,
         admin_require_forwarded_https=args.admin_require_forwarded_https,
         monitor_heartbeat_timeout=args.monitor_heartbeat_timeout,
+        tls=tls,
+        registry_host=args.registry_host,
+        registry_port=args.registry_port,
+        registry_enrollment_token=enrollment_token,
+        registry_behind_https_proxy=behind_proxy,
+        api_read_token=api_read_token,
     )

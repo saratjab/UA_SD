@@ -5,8 +5,6 @@ from enum import Enum
 
 
 class StationStatus(str, Enum):
-    """The five states required by the PDF. DERIVED - never stored."""
-
     AVAILABLE = "AVAILABLE"
     WATERING = "WATERING"
     LEAK = "LEAK"
@@ -15,8 +13,6 @@ class StationStatus(str, Enum):
 
 
 class AdminState(str, Enum):
-    """The only durable per-station state: blocked by CENTRAL or not."""
-
     ACTIVE = "ACTIVE"
     BLOCKED = "BLOCKED"
 
@@ -57,6 +53,8 @@ class Operator:
     operator_id: str
     name: str | None
     active: bool
+    last_seen_at: str | None = None
+    last_seen_ip: str | None = None
 
 
 @dataclass(frozen=True)
@@ -101,13 +99,30 @@ class RegistrationResult:
     ok: bool
     reason: str | None
     station: Station | None
-    enrolled: bool
+
+
+@dataclass(frozen=True)
+class StationCredential:
+    ws_id: str
+    salt: bytes
+    verifier: bytes
+    iterations: int
+    key_version: int
+    issued_at: str
+
+
+@dataclass(frozen=True)
+class RegistryResult:
+
+    ok: bool
+    reason: str | None = None
+    station: Station | None = None
+    credential: str | None = None
+    created: bool = False
 
 
 @dataclass(frozen=True)
 class StationView:
-    """What the monitoring panel needs to draw one station."""
-
     ws_id: str
     location: str
     status: StationStatus

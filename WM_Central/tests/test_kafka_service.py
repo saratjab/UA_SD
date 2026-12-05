@@ -6,7 +6,7 @@ from common.kafka_contract import decode, encode, envelope
 from WM_Central.kafka_service import CentralKafkaService
 from WM_Central.models import DenyReason, EndReason, IrrigationStatus
 from WM_Central.state_manager import StateManager
-from .helpers import DatabaseTestCase
+from .helpers import DatabaseTestCase, connect_station
 
 
 class FakePublisher:
@@ -32,7 +32,7 @@ class CentralKafkaTests(DatabaseTestCase):
         super().setUp()
         self.state = StateManager(self.db)
         self.connection = object()
-        self.state.register("WS_001", "North", self.connection)
+        connect_station(self.state, "WS_001", "North", self.connection)
         self.publisher = FakePublisher()
         self.service = CentralKafkaService(self.db, self.state, self.publisher)
 
@@ -96,18 +96,18 @@ class CentralKafkaTests(DatabaseTestCase):
         self.assertEqual(command["payload"], {})
 
     def test_station_discovery_returns_only_available_stations_to_requesting_operator(self) -> None:
-        self.state.register("WS_WATERING", "Watering Garden", object())
+        connect_station(self.state, "WS_WATERING", "Watering Garden", object())
         watering_request = envelope("ACTIVATION_REQUEST", {}, ws_id="WS_WATERING",
                                     operator_id="OP_001", request_id="watering-request")
         self.service.handle_activation(watering_request)
         self.service.handle_engine_event(envelope("IRRIGATION_STARTED", {},
                                                   ws_id="WS_WATERING", request_id="watering-request"))
 
-        self.state.register("WS_LEAK", "Leaking Garden", object())
+        connect_station(self.state, "WS_LEAK", "Leaking Garden", object())
         self.state.report_fault("WS_LEAK", self.state._connections["WS_LEAK"], "leak", "pipe")
-        self.state.register("WS_BLOCKED", "Blocked Garden", object())
+        connect_station(self.state, "WS_BLOCKED", "Blocked Garden", object())
         self.service.issue_station_command("BLOCK_WS", "WS_BLOCKED")
-        self.state.register("WS_OFFLINE", "Offline Garden", object())
+        connect_station(self.state, "WS_OFFLINE", "Offline Garden", object())
         self.state.disconnect("WS_OFFLINE", self.state._connections["WS_OFFLINE"])
 
         request = envelope("AVAILABLE_STATIONS_REQUEST", {},
@@ -168,7 +168,7 @@ class CentralKafkaTests(DatabaseTestCase):
 
         self.assertEqual(self.db.recover_open_irrigations(), 0)
         restarted_state = StateManager(self.db)
-        restarted_state.register("WS_001", "North", object())
+        connect_station(restarted_state, "WS_001", "North", object())
         restarted_service = CentralKafkaService(self.db, restarted_state, self.publisher)
         restarted_service.handle_engine_event(envelope(
             "IRRIGATION_TELEMETRY",
@@ -430,7 +430,7 @@ class CentralKafkaTests(DatabaseTestCase):
                 self.assertEqual(replies[0]["request_id"], f"{operator}-{run}")
 
     def test_two_operators_requesting_different_stations_at_once_are_both_authorized(self) -> None:
-        self.state.register("WS_002", "South", object())
+        connect_station(self.state, "WS_002", "South", object())
         self.submit_concurrently([
             envelope("ACTIVATION_REQUEST", {"duration_seconds": 5}, ws_id="WS_001", operator_id="OP_001", request_id="a"),
             envelope("ACTIVATION_REQUEST", {"duration_seconds": 5}, ws_id="WS_002", operator_id="OP_002", request_id="b"),

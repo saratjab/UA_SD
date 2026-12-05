@@ -7,7 +7,7 @@ from common.kafka_contract import encode, envelope
 from WM_Central.kafka_service import CentralKafkaService
 from WM_Central.state_manager import StateManager
 
-from .helpers import DatabaseTestCase
+from .helpers import DatabaseTestCase, connect_station
 from .test_kafka_service import FakePublisher
 
 
@@ -16,7 +16,7 @@ class CentralEventFeedTests(DatabaseTestCase):
         super().setUp()
         self.feed = reset_feed()
         self.state = StateManager(self.db)
-        self.state.register("WS_001", "North", object())
+        connect_station(self.state, "WS_001", "North", object())
         self.service = CentralKafkaService(self.db, self.state, FakePublisher())
 
     def timeline(self) -> list[tuple[str, str, str]]:

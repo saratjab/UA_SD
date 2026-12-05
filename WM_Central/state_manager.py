@@ -6,11 +6,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Iterator
 
+from .audit import CENTRAL, KEYS
 from .database import Database
 from .models import (
     AdminState,
     EndReason,
     IrrigationStatus,
+    StationCredential,
     StationStatus,
     StationView,
 )
@@ -26,7 +28,6 @@ def effective_status(
     has_open_fault: bool,
     irrigation_status: IrrigationStatus | None,
 ) -> StationStatus:
-    """Displayed status, first match wins (see ADR-001)."""
     if not connected:
         return StationStatus.DISCONNECTED
     if has_open_fault:
@@ -43,7 +44,6 @@ class RegisterOutcome:
     ok: bool
     reason: str | None = None
     ws_id: str | None = None
-    enrolled: bool = False
     replaced: Any = None
 
 
@@ -83,46 +83,71 @@ class StateManager:
                 )
 
     def set_termination_outgoing(self, factory: Any) -> None:
-        """Install the builder for messages sent when CENTRAL itself ends an
-        irrigation (STOP to the Engine, final summary to the operator)."""
         with self._lock:
             self._termination_outgoing = factory
 
     @contextmanager
     def exclusive(self) -> Iterator[None]:
-        """Hold the state lock across a check-then-act sequence (e.g. authorize)."""
         with self._lock:
             yield
 
-    def register(self, ws_id: str, location: str | None, connection: Any) -> RegisterOutcome:
+    def register(self, ws_id: str, connection: Any) -> RegisterOutcome:
         ws_id = ws_id.strip()
         with self._lock:
             previous = self._connections.get(ws_id)
             if previous is not None and previous is not connection:
                 LOGGER.warning("WS %s is already connected; rejecting a second registration", ws_id)
                 return RegisterOutcome(False, "already_connected")
-            result = self._db.register_station(ws_id, location)
+            result = self._db.authenticated_station(ws_id)
             if not result.ok:
                 return RegisterOutcome(False, result.reason)
             self._connections[ws_id] = connection
-            replaced = None
-        LOGGER.info(
-            "WS %s %s (%s)",
-            ws_id,
-            "ENROLLED" if result.enrolled else "authenticated",
-            result.station.location if result.station else "?",
-        )
-        if replaced is not None:
-            LOGGER.warning("WS %s registered again; the previous connection is replaced", ws_id)
-        return RegisterOutcome(True, None, ws_id, result.enrolled, replaced)
+        LOGGER.info("WS %s authenticated (%s)", ws_id, result.station.location if result.station else "?")
+        return RegisterOutcome(True, None, ws_id)
+
+    def is_registered(self, ws_id: str) -> bool:
+        return self._db.is_registered(ws_id)
+
+    def audit(self, category: str, action: str, outcome: str = "INFO", **kwargs: Any) -> int | None:
+        return self._db.audit.record(category, action, outcome, **kwargs)
+
+    def issue_station_key(self, ws_id: str, *, renew: bool = False) -> tuple[str, int | None, bytes | None]:
+        return self._db.issue_station_key(ws_id, renew=renew)
+
+    def restore_keys(self, ws_id: str, actor: Any = None) -> int | None:
+        revoked = self._db.revoke_station_key(ws_id)
+        if revoked is None:
+            return None
+        self.audit(KEYS, "KEYS_RESTORED", "ALERT", actor=actor or CENTRAL, ws_id=ws_id, revoked_key_version=revoked,
+                   effect="key deleted, station taken offline until it authenticates again")
+        with self._lock:
+            connection = self._connections.get(ws_id)
+        LOGGER.warning("Keys of WS %s restored: key v%s revoked, station taken offline", ws_id, revoked)
+        if connection is not None:
+            outcome = self.disconnect(ws_id, connection)
+            if outcome.was_current:
+                self.audit("STATION", "WS_DISCONNECTED", "INFO", actor=actor or CENTRAL, ws_id=ws_id,
+                           reason="keys restored", ended_request_id=outcome.ended_request_id)
+            close = getattr(connection, "close", None)
+            if callable(close):
+                close()
+        return revoked
+
+    def key_info(self, ws_id: str) -> dict[str, Any]:
+        return self._db.station_key_info(ws_id)
+
+    def location(self, ws_id: str) -> str:
+        station = self._db.get_station(ws_id)
+        return station.location if station is not None else ""
+
+    def credential(self, ws_id: str) -> StationCredential | None:
+        return self._db.get_credential(ws_id)
 
     def is_current(self, ws_id: str, connection: Any) -> bool:
         with self._lock:
             return self._connections.get(ws_id) is connection
 
     def disconnect(self, ws_id: str, connection: Any) -> DisconnectOutcome:
-        """The Monitor socket closed. Ignored if ``connection`` is stale
-        (already replaced by a newer registration of the same station)."""
         with self._lock:
             if self._connections.get(ws_id) is not connection:
                 return DisconnectOutcome(False)
@@ -150,8 +175,6 @@ class StateManager:
         details: str = "",
         detected_at: str | None = None,
     ) -> FaultOutcome:
-        """Fault reported by the station's Monitor. Any irrigation in progress
-        ends immediately (PDF: "it must end immediately")."""
         with self._lock:
             if self._connections.get(ws_id) is not connection:
                 return FaultOutcome(False, "not_registered")
@@ -161,8 +184,6 @@ class StateManager:
         return FaultOutcome(True, None, is_new, ended.request_id if ended else None)
 
     def resolve_fault(self, ws_id: str, connection: Any = None) -> bool:
-        """The contingency was resolved. If ``connection`` is given it must be
-        the station's current one."""
         with self._lock:
             if connection is not None and self._connections.get(ws_id) is not connection:
                 return False
@@ -172,7 +193,6 @@ class StateManager:
         return resolved
 
     def block_station(self, ws_id: str, outgoing=None) -> CommandOutcome:
-        """BLOCK WS: end any irrigation in progress, then OUT OF SERVICE."""
         with self._lock:
             if not self._db.set_admin_state(ws_id, AdminState.BLOCKED, outgoing):
                 return CommandOutcome(False)
@@ -190,14 +210,12 @@ class StateManager:
         return CommandOutcome(ok)
 
     def status_of(self, ws_id: str) -> StationStatus | None:
-        """None if the station is unknown."""
         for view in self.snapshot():
             if view.ws_id == ws_id:
                 return view.status
         return None
 
     def snapshot(self) -> list[StationView]:
-        """Consistent picture of every known station, sorted by ID."""
         with self._lock:
             stations = self._db.list_stations()
             faults = self._db.open_faults()

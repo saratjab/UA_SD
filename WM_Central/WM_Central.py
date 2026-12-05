@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import threading
 
 from .config import parse_args
+from . import audit
 from .database import Database
 from .admin_api import CentralAdminServer
 from .monitoring import log_station_table, monitor_loop, start_control_menu
@@ -12,6 +14,9 @@ from .socket_server import CentralSocketServer
 from .state_manager import StateManager
 from .kafka_service import CentralKafkaService
 from common.kafka_transport import KafkaPublisher, KafkaUnavailable
+from common.message_crypto import MessageCipher, encryption_required
+from common.security import SecurityConfigurationError, TLSSettings, server_tls_context
+from WM_Registry.registry_api import RegistryServer
 
 
 LOGGER = logging.getLogger("wm_central")
@@ -28,6 +33,14 @@ def main(argv: list[str] | None = None) -> int:
     config = parse_args(argv)
     configure_logging(config.log_level)
 
+    try:
+        tls_context = server_tls_context(getattr(config, "tls", TLSSettings(require=False)))
+    except (SecurityConfigurationError, OSError, ValueError) as exc:
+        LOGGER.error("TLS configuration error: %s", exc)
+        return 2
+    if tls_context is None:
+        LOGGER.warning("WM_REQUIRE_TLS=false and no certificate: the station socket runs in PLAINTEXT (development only)")
+
     db = Database(config.db_path)
     db.initialize()
     db.recover_open_irrigations()
@@ -35,6 +48,11 @@ def main(argv: list[str] | None = None) -> int:
         db.load_seed_file()
         LOGGER.info("Development operators loaded")
 
+    db.audit.set_jsonl_path(getattr(config, "audit_log_path", None) or os.environ.get("AUDIT_LOG_PATH") or None)
+    db.audit.record(audit.SYSTEM, "CENTRAL_STARTED", "INFO",
+                    tls="on" if tls_context is not None else "OFF (development)",
+                    station_message_encryption="on" if encryption_required() else "OFF (development)",
+                    registry_port=getattr(config, "registry_port", 0) or None)
     state = StateManager(db)
     log_station_table(LOGGER, state)
 
@@ -43,7 +61,12 @@ def main(argv: list[str] | None = None) -> int:
     kafka = None
     stop = threading.Event()
     try:
-        publisher = KafkaPublisher(f"{config.kafka_host}:{config.kafka_port}")
+        cipher = MessageCipher(db.keyring()) if encryption_required() else None
+        if cipher is None:
+            LOGGER.warning("WM_ENCRYPT_STATION_MESSAGES=false: Central <-> station Kafka messages are NOT encrypted")
+        else:
+            LOGGER.info("Central <-> station Kafka messages are encrypted with per-station AES-256-GCM keys")
+        publisher = KafkaPublisher(f"{config.kafka_host}:{config.kafka_port}", cipher=cipher)
         kafka = CentralKafkaService(db, state, publisher)
         workers = [kafka.activation_worker(f"{config.kafka_host}:{config.kafka_port}"), kafka.event_worker(f"{config.kafka_host}:{config.kafka_port}")]
         for worker in workers:
@@ -52,8 +75,22 @@ def main(argv: list[str] | None = None) -> int:
             thread.start(); kafka_threads.append(thread)
     except KafkaUnavailable as exc:
         LOGGER.error("Kafka integration disabled: %s", exc)
+        db.audit.record(audit.SYSTEM, "KAFKA_UNAVAILABLE", "FAILURE", error=str(exc))
     server = CentralSocketServer(config.socket_host, config.socket_port, state,
-                                 heartbeat_timeout=getattr(config, "monitor_heartbeat_timeout", 5.0))
+                                 heartbeat_timeout=getattr(config, "monitor_heartbeat_timeout", 5.0),
+                                 ssl_context=tls_context)
+    registry_server = (
+        RegistryServer(
+            config.registry_host,
+            config.registry_port,
+            db,
+            enrollment_token=config.registry_enrollment_token or "",
+            ssl_context=None if config.registry_behind_https_proxy else tls_context,
+            require_forwarded_https=config.registry_behind_https_proxy,
+        )
+        if getattr(config, "registry_port", 0) > 0
+        else None
+    )
     outbox_thread: threading.Thread | None = None
     admin_server = (
         CentralAdminServer(
@@ -63,6 +100,7 @@ def main(argv: list[str] | None = None) -> int:
             state,
             kafka,
             require_forwarded_https=config.admin_require_forwarded_https,
+            read_token=getattr(config, "api_read_token", None),
         )
         if kafka is not None and config.admin_port > 0
         else None
@@ -75,6 +113,8 @@ def main(argv: list[str] | None = None) -> int:
         LOGGER.warning("CENTRAL control interface unavailable because Kafka is not connected")
     try:
         server.start()
+        if registry_server is not None:
+            registry_server.start()
         if admin_server is not None:
             admin_server.start()
         threading.Thread(target=monitor_loop, args=(state, stop), name="central-monitor", daemon=True).start()
@@ -87,6 +127,8 @@ def main(argv: list[str] | None = None) -> int:
         raise
     finally:
         stop.set()
+        if registry_server is not None:
+            registry_server.stop()
         if admin_server is not None:
             admin_server.stop()
         for worker in workers:
@@ -96,6 +138,7 @@ def main(argv: list[str] | None = None) -> int:
         if outbox_thread is not None:
             outbox_thread.join(timeout=12.0)
         server.stop()
+        db.audit.record(audit.SYSTEM, "CENTRAL_STOPPED", "INFO")
         db.close()
     return 0
 

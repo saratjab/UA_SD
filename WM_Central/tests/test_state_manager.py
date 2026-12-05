@@ -10,7 +10,7 @@ from WM_Central.models import (
 )
 from WM_Central.state_manager import StateManager, effective_status
 
-from .helpers import DatabaseTestCase
+from .helpers import DatabaseTestCase, connect_station
 
 A = StationStatus
 ACTIVE, BLOCKED = AdminState.ACTIVE, AdminState.BLOCKED
@@ -18,8 +18,6 @@ AUTHORIZED, WATERING = IrrigationStatus.AUTHORIZED, IrrigationStatus.WATERING
 
 
 class EffectiveStatusTests(unittest.TestCase):
-    """The precedence table from ADR-001, one row per rule."""
-
     CASES = [
         (False, ACTIVE,  False, None,       A.DISCONNECTED),
         (False, BLOCKED, True,  WATERING,   A.DISCONNECTED),
@@ -53,7 +51,7 @@ class StateManagerTests(DatabaseTestCase):
         self.conn = object()
 
     def register(self, ws_id: str = "WS_001", location: str | None = "North Garden", conn=None):
-        return self.state.register(ws_id, location, conn or self.conn)
+        return connect_station(self.state, ws_id, location, conn or self.conn)
 
     def start_irrigation(self, request_id: str = "r1", operator: str = "OP_001") -> None:
         self.db.record_irrigation_request(request_id, "WS_001", operator, 60)
@@ -61,12 +59,12 @@ class StateManagerTests(DatabaseTestCase):
 
     def test_registered_station_is_available(self) -> None:
         outcome = self.register()
-        self.assertTrue(outcome.ok and outcome.enrolled)
+        self.assertTrue(outcome.ok)
         self.assertEqual(self.state.status_of("WS_001"), A.AVAILABLE)
 
-    def test_rejected_registration_leaves_no_trace(self) -> None:
-        outcome = self.register(location=None)
-        self.assertEqual((outcome.ok, outcome.reason), (False, "missing_location"))
+    def test_station_not_in_registry_is_rejected_and_leaves_no_trace(self) -> None:
+        outcome = self.state.register("WS_001", self.conn)
+        self.assertEqual((outcome.ok, outcome.reason), (False, "not_registered"))
         self.assertEqual(self.state.snapshot(), [])
 
     def test_unknown_station_has_no_status(self) -> None:
@@ -191,8 +189,8 @@ class StateManagerTests(DatabaseTestCase):
             {view.ws_id: view.status for view in restarted.snapshot()},
             {"WS_001": A.DISCONNECTED, "WS_002": A.DISCONNECTED},
         )
-        restarted.register("WS_001", None, object())
-        restarted.register("WS_002", None, object())
+        connect_station(restarted, "WS_001", None, object())
+        connect_station(restarted, "WS_002", None, object())
         statuses = {view.ws_id: view.status for view in restarted.snapshot()}
         self.assertEqual(statuses, {"WS_001": A.OUT_OF_SERVICE, "WS_002": A.WATERING})
 
