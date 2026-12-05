@@ -46,6 +46,17 @@
   </div>
 
   <section class="card stack">
+    <div class="row"><h2>WM_Registry registration</h2><div class="grow"></div><span id="registry-chip"></span></div>
+    <dl class="kv" id="registry-kv"></dl>
+    <div class="row" style="gap:8px">
+      <button class="btn primary" id="registry-register" type="button">Register / update location</button>
+      <button class="btn" id="central-authenticate" type="button">Authenticate with Central</button>
+      <button class="btn danger" id="registry-unregister" type="button">Unregister</button>
+    </div>
+    <p class="muted" style="margin:0;font-size:12.5px">Registration goes to WM_Registry over HTTPS and returns this station's credential, which is saved locally (0600). Central only accepts registered stations: it sends a one-time challenge and this Monitor answers with an HMAC proof, so the credential itself never travels.</p>
+  </section>
+
+  <section class="card stack">
     <div class="row"><h2>WM_Central outages</h2><div class="grow"></div><span class="muted" style="font-size:12px">kept after Central is back</span></div>
     <div id="outages"></div>
   </section>

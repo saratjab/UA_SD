@@ -20,7 +20,6 @@
   <button class="btn ghost sm" id="sign-out" hidden>Sign out</button>
 </header>
 
-<!-- Sign in -->
 <section id="login" class="page" hidden>
   <div class="card login">
     <form id="login-form" class="stack">
@@ -37,7 +36,7 @@
   </div>
 </section>
 
-<!-- Console -->
+
 <div id="app" class="page" hidden>
   <div class="layout">
     <aside class="card menu" aria-label="Central controls">
@@ -87,6 +86,25 @@
         </div>
       </section>
 
+      <section class="section" id="audit-section">
+        <details class="collapsible" open>
+          <summary class="section-head"><span class="chev">&#9656;</span><h2>Audit log</h2><span class="muted" style="font-size:12px" id="audit-summary">who, from where, what and with which result</span></summary>
+          <div class="row" style="margin:10px 0;gap:8px">
+            <input type="search" id="audit-filter" placeholder="Filter by station, actor, IP or action" aria-label="Filter audit log">
+            <div class="grow"></div>
+            <span id="audit-integrity" class="muted" style="font-size:12px"></span>
+            <button class="btn sm" id="audit-verify" type="button">Verify integrity</button>
+          </div>
+          <div class="table-wrap feed-wrap">
+            <table class="feed">
+              <thead><tr><th>Time</th><th>Category</th><th>Action</th><th>Result</th><th>Who</th><th>From</th><th>Station</th><th>Details</th></tr></thead>
+              <tbody id="audit-rows"></tbody>
+            </table>
+            <div id="audit-empty" class="empty" style="border:0;border-radius:0">No audit entries yet.</div>
+          </div>
+        </details>
+      </section>
+
       <section class="section" id="events-section">
         <details class="collapsible" open>
           <summary class="section-head"><span class="chev">&#9656;</span><h2>Live events</h2><span class="muted" style="font-size:12px">messages Central exchanges with Field Operators and stations</span></summary>
@@ -104,7 +122,6 @@
   </div>
 </div>
 
-<!-- Start irrigation -->
 <dialog id="start-dialog">
   <form method="dialog" id="start-form">
     <h2 id="start-title">Start irrigation</h2>
@@ -132,7 +149,6 @@
   </form>
 </dialog>
 
-<!-- One-station action (block / activate / stop) -->
 <dialog id="station-dialog">
   <form method="dialog" id="station-form">
     <h2 id="station-title"></h2>
@@ -148,7 +164,6 @@
   </form>
 </dialog>
 
-<!-- Results -->
 <dialog id="result-dialog">
   <form method="dialog">
     <h2 id="result-title">Result</h2>

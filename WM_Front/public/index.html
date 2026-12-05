@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WaterManagement · Central dashboard</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true">WM</div>
+    <div>
+      <h1>WaterManagement</h1>
+      <div class="sub">Central monitoring dashboard · data from API_Central</div>
+    </div>
+  </div>
+  <div class="grow"></div>
+  <span id="updated" class="faint"></span>
+  <span id="live" class="live">Connecting</span>
+</header>
+
+<main class="page">
+  <div id="banner" class="banner" role="alert" hidden></div>
+
+  <section class="tiles" id="tiles" aria-label="Summary"></section>
+
+  <section class="section" aria-labelledby="h-stations">
+    <div class="section-head"><h2 id="h-stations">Watering stations</h2><span class="count" id="count-stations">0</span></div>
+    <div class="card table-card">
+      <table>
+        <thead><tr>
+          <th>Station</th><th>Location</th><th>Status</th><th>Registration</th><th>Activation</th>
+          <th>Key (token)</th><th>Irrigation</th><th>Fault</th>
+        </tr></thead>
+        <tbody id="stations"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="two-col">
+    <section class="section" aria-labelledby="h-irrigations">
+      <div class="section-head"><h2 id="h-irrigations">Ongoing irrigations</h2><span class="count" id="count-irrigations">0</span></div>
+      <div class="card table-card">
+        <table>
+          <thead><tr><th>Station</th><th>Operator</th><th>Status</th><th>Mode</th><th>Elapsed</th><th>Volume</th><th>Flow</th></tr></thead>
+          <tbody id="irrigations"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="h-operators">
+      <div class="section-head"><h2 id="h-operators">Operators</h2><span class="count" id="count-operators">0</span></div>
+      <div class="card table-card">
+        <table>
+          <thead><tr><th>Operator</th><th>State</th><th>Last seen</th><th>Watering</th><th>Last request</th></tr></thead>
+          <tbody id="operators"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <div class="two-col">
+    <section class="section" aria-labelledby="h-events">
+      <div class="section-head"><h2 id="h-events">Errors, incidents and alerts</h2><span class="count" id="count-events">0</span></div>
+      <div class="card"><ol class="feed" id="events"></ol></div>
+    </section>
+
+    <section class="section" aria-labelledby="h-weather">
+      <div class="section-head"><h2 id="h-weather">Weather and WM_W alerts</h2></div>
+      <div class="card" id="weather"></div>
+    </section>
+  </div>
+</main>
+</body>
+</html>

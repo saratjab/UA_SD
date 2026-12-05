@@ -64,7 +64,19 @@
     if (s.request_id) buttons.push(el("button", { class: "btn danger sm", text: "Stop", onclick: () => stopOne(s.station_id) }));
     if (blocked) buttons.push(el("button", { class: "btn okish sm", text: "Activate", onclick: () => control({ action: "activate", station_id: s.station_id }, "Activate " + s.station_id) }));
     else buttons.push(el("button", { class: "btn warn sm", text: "Block", onclick: () => confirmBlock(s.station_id) }));
+    if (s.key && s.key.state === "ACTIVE") buttons.push(el("button", { class: "btn danger sm", text: "Restore keys", title: "Revoke this station's encryption key (suspected leak)", onclick: () => restoreKeys(s.station_id, s.key.key_version) }));
     return buttons;
+  }
+
+  function keyText(k) {
+    if (!k || k.state === "NONE") return "none yet";
+    return "v" + k.key_version + " · " + (k.state === "ACTIVE" ? "active" : "revoked");
+  }
+
+  async function restoreKeys(id, version) {
+    if (await WM.confirm({ title: "Restore keys of " + id + "?", message: "Its AES key v" + version + " is revoked and the station is taken offline. Messages still sealed with that key are rejected. The station's Monitor must authenticate again (its option 3) to receive a new key.", confirmText: "Restore keys", danger: true })) {
+      control({ action: "restore_keys", station_id: id }, "Restore keys of " + id);
+    }
   }
 
   function renderStations() {
@@ -86,7 +98,8 @@
         el("div", { class: "metrics" },
           metric("Flow", s.status === "WATERING" ? WM.flow(s.flow_rate_lpm) : "—"),
           metric("Volume", s.status === "WATERING" ? WM.litres(s.total_volume_liters) : "—"),
-          metric("Operator", irrigation ? (irrigation.operator_id === "CENTRAL" ? "Central" : irrigation.operator_id === "LOCAL" ? "Station (local)" : irrigation.operator_id) : "—")),
+          metric("Operator", irrigation ? (irrigation.operator_id === "CENTRAL" ? "Central" : irrigation.operator_id === "LOCAL" ? "Station (local)" : irrigation.operator_id) : "—"),
+          metric("AES key", keyText(s.key))),
         irrigation ? WM.progress(irrigation) : null,
         s.fault ? el("div", { class: "fault", text: s.fault }) : null,
         el("div", { class: "card-actions" }, stationActions(s)));
@@ -328,7 +341,40 @@
     if (changed("stations", stations)) renderStations();
     if (changed("live", irrigations.live)) renderLive(irrigations.live);
     if (changed("history", irrigations.recent)) renderHistory(irrigations.recent);
+    if (state.audit && changed("audit", state.audit.recent)) { auditEntries = state.audit.recent; renderAudit(state.audit.counts); }
   }
+
+  let auditEntries = [];
+  const OUTCOME_CHIP = { SUCCESS: "ok", FAILURE: "bad", ALERT: "bad", INFO: "plain" };
+  function auditDetails(d) {
+    return Object.entries(d || {}).map(([k, v]) => k + "=" + (typeof v === "object" ? JSON.stringify(v) : v)).join(" · ");
+  }
+  function renderAudit(counts) {
+    const q = ($("#audit-filter").value || "").trim().toLowerCase();
+    const rows = auditEntries.filter((e) => !q || [e.action, e.category, e.actor_type, e.actor_id, e.source_ip, e.ws_id, auditDetails(e.details)].join(" ").toLowerCase().includes(q));
+    replace($("#audit-rows"), rows.map((e) => el("tr", {},
+      el("td", { class: "mono", text: WM.time(e.ts) }),
+      el("td", { text: e.category }),
+      el("td", { class: "mono", text: e.action }),
+      el("td", {}, el("span", { class: "chip " + (OUTCOME_CHIP[e.outcome] || "plain"), text: e.outcome })),
+      el("td", { text: e.actor_type + (e.actor_id ? " " + e.actor_id : "") }),
+      el("td", { class: "mono", text: e.source_ip || "—" }),
+      el("td", { class: "mono", text: e.ws_id || "—" }),
+      el("td", { class: "muted", text: auditDetails(e.details) }))));
+    $("#audit-empty").hidden = rows.length > 0;
+    if (counts) {
+      const total = Object.values(counts).reduce((a, b) => a + b, 0);
+      $("#audit-summary").textContent = total + " entries · " + (counts.FAILURE || 0) + " failures · " + (counts.ALERT || 0) + " alerts (last " + auditEntries.length + " shown)";
+    }
+  }
+  $("#audit-filter").addEventListener("input", () => renderAudit());
+  $("#audit-verify").addEventListener("click", async () => {
+    try {
+      const r = await WM.api(API + "/audit/verify");
+      $("#audit-integrity").textContent = r.ok ? "hash chain intact (" + r.entries + " entries)" : "TAMPERED at entry #" + r.first_bad_id;
+      WM.toast(r.ok ? "Audit log intact" : "Audit log tampered", r.ok ? "ok" : "bad", r.ok ? r.entries + " entries verified (SHA-256 chain)" : "first bad entry #" + r.first_bad_id);
+    } catch (e) { WM.toast("Could not verify", "bad", e.message); }
+  });
 
   async function startConsole() {
     $("#login").hidden = true;

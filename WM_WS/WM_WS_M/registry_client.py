@@ -1,0 +1,120 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import ssl
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+
+LOGGER = logging.getLogger(__name__)
+
+
+class RegistryError(Exception):
+    def __init__(self, message: str, status: int | None = None, error: str | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.error = error
+
+
+class CredentialStore:
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+
+    def load(self) -> dict[str, Any] | None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
+            LOGGER.error("Credential file %s is unreadable: %s", self.path, exc)
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("credential"), str):
+            LOGGER.error("Credential file %s is malformed", self.path)
+            return None
+        return data
+
+    def credential(self, ws_id: str) -> str | None:
+        data = self.load()
+        if data is None or data.get("ws_id") != ws_id:
+            return None
+        return data["credential"]
+
+    def save(self, data: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".cred-", dir=str(self.path.parent))
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2)
+            os.replace(tmp, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def delete(self) -> bool:
+        try:
+            self.path.unlink()
+            return True
+        except FileNotFoundError:
+            return False
+
+
+class RegistryClient:
+    def __init__(self, base_url: str, ssl_context: ssl.SSLContext | None, timeout: float = 10.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.ssl_context = ssl_context
+        self.timeout = timeout
+        if self.base_url.startswith("http://") and ssl_context is not None:
+            raise ValueError("WM_Registry URL must use https:// when TLS is required")
+
+    def register(self, ws_id: str, location: str, *, enrollment_token: str | None = None,
+                 credential: str | None = None) -> tuple[int, dict[str, Any]]:
+        headers = {"Content-Type": "application/json"}
+        if credential:
+            headers["Authorization"] = f"Bearer {credential}"
+        elif enrollment_token:
+            headers["X-Enrollment-Token"] = enrollment_token
+        return self._call("PUT", ws_id, {"location": location}, headers)
+
+    def unregister(self, ws_id: str, credential: str) -> tuple[int, dict[str, Any]]:
+        return self._call("DELETE", ws_id, None, {"Authorization": f"Bearer {credential}"})
+
+    def status(self, ws_id: str) -> tuple[int, dict[str, Any]]:
+        return self._call("GET", ws_id, None, {}, accept_404=True)
+
+    def _call(self, method: str, ws_id: str, body: dict[str, Any] | None, headers: dict[str, str],
+              *, accept_404: bool = False) -> tuple[int, dict[str, Any]]:
+        url = f"{self.base_url}/v1/stations/{quote(ws_id, safe='')}"
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        request = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout, context=self.ssl_context) as response:
+                return response.status, _json(response.read())
+        except urllib.error.HTTPError as exc:
+            payload = _json(exc.read())
+            if accept_404 and exc.code == 404:
+                return exc.code, payload
+            error = str(payload.get("error", exc.reason))
+            raise RegistryError(f"WM_Registry answered {exc.code}: {error}", exc.code, error) from None
+        except (urllib.error.URLError, OSError, ssl.SSLError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise RegistryError(f"WM_Registry unreachable: {reason}") from None
+
+
+def _json(raw: bytes) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return value if isinstance(value, dict) else {}
