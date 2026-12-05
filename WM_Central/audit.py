@@ -120,19 +120,29 @@ class AuditLog:
 
     def query(self, *, limit: int = 100, after: int | None = None, ws_id: str | None = None,
               category: str | None = None, outcome: str | None = None, action: str | None = None,
-              outcomes: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
+              outcomes: tuple[str, ...] | None = None, before: int | None = None,
+              actor: str | None = None, text: str | None = None) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), MAX_QUERY_LIMIT))
         where, params = [], []
-        for column, value in (("ws_id", ws_id), ("category", category), ("outcome", outcome), ("action", action)):
+        for column, value in (("ws_id", ws_id), ("category", category), ("outcome", outcome), ("action", action),
+                              ("actor_id", actor)):
             if value:
                 where.append(f"{column} = ?")
                 params.append(value)
         if outcomes:
             where.append("outcome IN (" + ",".join("?" * len(outcomes)) + ")")
             params.extend(outcomes)
+        if text:
+            pattern = "%" + text.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            where.append("(LOWER(action) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(ws_id, '')) LIKE ? ESCAPE '\\' "
+                         "OR LOWER(COALESCE(actor_id, '')) LIKE ? ESCAPE '\\' OR LOWER(details) LIKE ? ESCAPE '\\')")
+            params.extend([pattern] * 4)
         if after is not None:
             where.append("audit_id > ?")
             params.append(int(after))
+        if before is not None:
+            where.append("audit_id < ?")
+            params.append(int(before))
         sql = "SELECT * FROM audit_log" + (" WHERE " + " AND ".join(where) if where else "")
         sql += " ORDER BY audit_id " + ("ASC" if after is not None else "DESC") + " LIMIT ?"
         rows = self._db._all(sql, (*params, limit))

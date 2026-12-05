@@ -29,7 +29,9 @@ class MonitorConfig:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="WaterManagement Watering Station Monitor")
     parser.add_argument("--ws-id", required=True, help="Watering Station ID")
-    parser.add_argument("--location", default="", help="Watering Station location")
+    parser.add_argument("--location", default="",
+                        help="Optional: pre-fills the location on the Monitor's registration page "
+                             "(the station registers from that page, or from the terminal menu)")
     parser.add_argument("--central-host", required=True, help="WM_Central TCP host")
     parser.add_argument("--central-port", required=True, type=int, help="WM_Central TCP port")
     parser.add_argument(

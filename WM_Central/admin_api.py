@@ -17,7 +17,6 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from common.event_panel import events_payload
 from common.event_panel import feed
-from common.web_console import STREAM_HEADERS, parse_after, render_page, run_stream, security_headers, static_assets
 
 from .audit import ADMIN, SECURITY, Actor
 from .database import CENTRAL_OPERATOR_ID
@@ -28,9 +27,6 @@ LOGGER = logging.getLogger("wm_central.admin_api")
 MAX_REQUEST_BYTES = 16 * 1024
 MAX_CONCURRENT_ADMIN_REQUESTS = 32
 RECENT_IRRIGATIONS_LIMIT = 50
-MAX_ADMIN_STREAMS = 8
-AUDIT_PANEL_LIMIT = 60
-_ASSETS = static_assets()
 
 
 class AdminConflict(Exception):
@@ -83,7 +79,6 @@ class CentralAdminServer:
         self._state, self._service = state, service
         self._require_forwarded_https = require_forwarded_https
         self._stopping = threading.Event()
-        self._streams = threading.BoundedSemaphore(MAX_ADMIN_STREAMS)
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -144,18 +139,9 @@ def _handler_type(owner: CentralAdminServer) -> type[BaseHTTPRequestHandler]:
             if self._api("GET"):
                 return
             parts = urlsplit(self.path)
-            if parts.path == "/panel":
-                self._reply_panel()
-                return
-            if parts.path.startswith("/static/"):
-                self._reply_static(parts.path[len("/static/"):])
-                return
             if not self._authorize():
                 return
             query = {key: values[0] for key, values in parse_qs(parts.query).items()}
-            if parts.path == "/v1/stream":
-                self._reply_stream(parse_after(query.get("after")))
-                return
             routes = {
                 "/v1/events": lambda: events_payload(query.get("after", "0")),
                 "/v1/stations": lambda: {"stations": _station_rows(owner)},
@@ -287,67 +273,6 @@ def _handler_type(owner: CentralAdminServer) -> type[BaseHTTPRequestHandler]:
                 LOGGER.warning("Admin response write failed for client %s", self.client_address[0])
             self.close_connection = True
 
-        def _reply_stream(self, after: int) -> None:
-            if not owner._streams.acquire(blocking=False):
-                self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "too many live streams"})
-                return
-            try:
-                self._last_status = int(HTTPStatus.OK)
-                self.send_response(HTTPStatus.OK)
-                for name, value in STREAM_HEADERS.items():
-                    self.send_header(name, value)
-                self.end_headers()
-                self.close_connection = True
-
-                def write(chunk: bytes) -> None:
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-
-                run_stream(write, feed(), lambda: _console_state(owner), after, owner._stopping)
-            except OSError:
-                pass  
-            except Exception:
-                LOGGER.exception("Central live stream failed")
-            finally:
-                owner._streams.release()
-
-        def _https_ok(self) -> bool:
-            if owner._require_forwarded_https and self.headers.get("X-Forwarded-Proto", "").lower() != "https":
-                self._reply(HTTPStatus.FORBIDDEN, {"error": "https_required"})
-                return False
-            return True
-
-        def _reply_panel(self) -> None:
-            if not self._https_ok():
-                return
-            config = {"title": "WM_Central", "component": "central", "apiBase": "/v1",
-                      "eventsPath": "/v1/events", "streamPath": "/v1/stream", "requiresToken": True}
-            self._reply_bytes("text/html; charset=utf-8", render_page("central", config).encode("utf-8"))
-
-        def _reply_static(self, name: str) -> None:
-            if not self._https_ok():
-                return
-            asset = _ASSETS.get(name)
-            if asset is None:
-                self._reply(HTTPStatus.NOT_FOUND, {"error": "not_found"})
-                return
-            self._reply_bytes(*asset)
-
-        def _reply_bytes(self, content_type: str, data: bytes) -> None:
-            self._last_status = int(HTTPStatus.OK)
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(data)))
-            for name, value in security_headers().items():
-                self.send_header(name, value)
-            self.send_header("Connection", "close")
-            self.end_headers()
-            try:
-                self.wfile.write(data)
-            except OSError:
-                LOGGER.warning("Admin response write failed for client %s", self.client_address[0])
-            self.close_connection = True
-
         def log_message(self, _format: str, *_args: Any) -> None:
             LOGGER.info(
                 "Central admin HTTP method=%s status=%s client=%s",
@@ -401,7 +326,7 @@ def _irrigation_row(owner: CentralAdminServer, record: Any, views: dict[str, Any
 
 def _station_rows(owner: CentralAdminServer) -> list[dict[str, Any]]:
     live = owner._service.db.live_irrigations()
-    views = owner._state.snapshot()
+    views = owner._state.snapshot(registered_only=True)
     by_id = {view.ws_id: view for view in views}
     rows = []
     for view in views:
@@ -429,7 +354,7 @@ def _irrigation_rows(owner: CentralAdminServer, query: dict[str, str]) -> dict[s
     except ValueError:
         raise ValueError("limit must be a whole number") from None
     limit = max(1, min(limit, 500))
-    views = {view.ws_id: view for view in owner._state.snapshot()}
+    views = {view.ws_id: view for view in owner._state.snapshot(registered_only=True)}
     db = owner._service.db
     live = [_irrigation_row(owner, record, views)
             for record in sorted(db.live_irrigations().values(), key=lambda r: r.requested_at)]
@@ -450,7 +375,7 @@ def _irrigation_rows(owner: CentralAdminServer, query: dict[str, str]) -> dict[s
 
 
 def _overview(owner: CentralAdminServer) -> dict[str, Any]:
-    views = owner._state.snapshot()
+    views = owner._state.snapshot(registered_only=True)
     counts = {status.value: 0 for status in StationStatus}
     for view in views:
         counts[view.status.value] += 1
@@ -460,16 +385,6 @@ def _overview(owner: CentralAdminServer) -> dict[str, Any]:
         "blocked": sum(1 for view in views if view.admin_state.value == "BLOCKED"),
         "monitors_connected": len(owner._state.connected_ws_ids()),
         "live_irrigations": len(owner._service.db.live_irrigations()),
-    }
-
-
-def _console_state(owner: CentralAdminServer) -> dict[str, Any]:
-    return {
-        "overview": _overview(owner),
-        "stations": _station_rows(owner),
-        "irrigations": _irrigation_rows(owner, {}),
-        "audit": {"recent": owner._service.db.audit.query(limit=AUDIT_PANEL_LIMIT),
-                  "counts": owner._service.db.audit.counts()},
     }
 
 
@@ -494,7 +409,7 @@ def _execute_command(owner: CentralAdminServer, body: dict[str, Any], idempotenc
     if not isinstance(station_selector, str) or not station_selector.strip():
         raise ValueError("station_id must be a registered ID or 'all'")
     station_selector = station_selector.strip()
-    station_views = owner._state.snapshot()
+    station_views = owner._state.snapshot(registered_only=True)
     stations = {view.ws_id: view for view in station_views}
     all_stations = station_selector.lower() == "all"
     if all_stations:

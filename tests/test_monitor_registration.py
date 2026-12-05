@@ -122,9 +122,50 @@ class MonitorRegistrationTests(unittest.TestCase):
     def test_registration_without_enrollment_token_fails_cleanly(self) -> None:
         self.monitor.enrollment_token = None
         result = self.monitor.registry_register()
-        self.assertFalse(result["ok"])
-        self.assertIn("401", result["error"])
+        self.assertEqual(result, {"ok": False, "error": "enrollment token required"})
         self.assertIsNone(self.store.load())
+        self.assertFalse(self.monitor.registration_status()["enrollment_token_configured"])
+
+    def test_register_from_the_page_with_typed_location_and_token(self) -> None:
+        self.monitor.enrollment_token = None
+        result = self.monitor.registry_register(location="  Elche Park ", enrollment_token=TOKEN)
+        self.assertEqual(result, {"ok": True, "registered": True, "location": "Elche Park", "authenticated": True})
+        self.assertEqual(self.db.get_station("WS_M").location, "Elche Park")
+        status = self.monitor.registration_status()
+        self.assertEqual((status["ws_id"], status["location"], status["registered"]), ("WS_M", "Elche Park", True))
+        self.assertNotIn(TOKEN, str(self.monitor.status()))
+
+    def test_wrong_enrollment_token_and_duplicate_station_have_clear_errors(self) -> None:
+        result = self.monitor.registry_register(location="Alicante", enrollment_token="wrong")
+        self.assertEqual(result, {"ok": False, "error": "wrong enrollment token"})
+        self.db.registry_register("WS_M", "Elsewhere", iterations=1000)
+        result = self.monitor.registry_register(location="Alicante", enrollment_token=TOKEN)
+        self.assertFalse(result["ok"])
+        self.assertIn("already registered", result["error"])
+        self.assertIsNone(self.store.load())
+
+    def test_invalid_location_is_refused_locally(self) -> None:
+        result = self.monitor.registry_register(location="x" * 200, enrollment_token=TOKEN)
+        self.assertFalse(result["ok"])
+        self.assertIsNone(self.store.load())
+
+    def test_update_location_keeps_the_central_session(self) -> None:
+        self.assertFalse(self.monitor.update_location("Murcia")["ok"])  
+        self.monitor.registry_register()
+        session = self.monitor._central_session
+        result = self.monitor.update_location("Murcia")
+        self.assertEqual(result, {"ok": True, "registered": True, "location": "Murcia", "authenticated": True})
+        self.assertEqual(self.db.get_station("WS_M").location, "Murcia")
+        self.assertEqual(self.store.load()["location"], "Murcia")
+        self.assertEqual(self.monitor.status()["location"], "Murcia")
+        self.assertEqual(self.monitor._central_session, session, "a location change must not reconnect")
+        self.assertEqual(self.state.status_of("WS_M"), StationStatus.AVAILABLE)
+        self.assertFalse(self.monitor.update_location("  ")["ok"])
+
+    def test_terminal_menu_asks_for_the_location(self) -> None:
+        answers = iter(["Valencia"])
+        self.assertTrue(menu.execute_choice("1", self.monitor, lambda _prompt: next(answers)))
+        self.assertEqual(self.store.load()["location"], "Valencia")
 
 
 if __name__ == "__main__":

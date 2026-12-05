@@ -18,9 +18,21 @@ MENU = (
 )
 
 
-def execute_choice(choice: str, monitor: Any) -> bool:
+def _register_from_terminal(monitor: Any, input_fn: Callable[[str], str] | None) -> dict[str, Any]:
+    if input_fn is None:
+        return monitor.registry_register()
+    current = monitor.location
+    location = input_fn(f"Location [{current or 'required'}]: ").strip() or current
+    token = None
+    status = monitor.registration_status()
+    if not status.get("registered") and not status.get("enrollment_token_configured"):
+        token = input_fn("Enrollment token: ").strip()
+    return monitor.registry_register(location=location, enrollment_token=token)
+
+
+def execute_choice(choice: str, monitor: Any, input_fn: Callable[[str], str] | None = None) -> bool:
     actions: dict[str, Callable[[], dict[str, Any]]] = {
-        "1": monitor.registry_register,
+        "1": lambda: _register_from_terminal(monitor, input_fn),
         "2": monitor.registry_unregister,
         "3": monitor.authenticate_now,
         "4": monitor.registration_status,
@@ -47,7 +59,7 @@ def menu_loop(monitor: Any, input_fn: Callable[[str], str] = input) -> None:
         except (EOFError, KeyboardInterrupt):
             return
         try:
-            if not execute_choice(choice, monitor):
+            if not execute_choice(choice, monitor, input_fn):
                 return
         except Exception:
             LOGGER.exception("Menu option %r failed", choice)

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>WaterManagement · Central dashboard</title>
+<title>WaterManagement · Central</title>
 <link rel="stylesheet" href="/style.css">
 <script src="/app.js" defer></script>
 </head>
@@ -12,66 +12,183 @@
   <div class="brand">
     <div class="brand-mark" aria-hidden="true">WM</div>
     <div>
-      <h1>WaterManagement</h1>
-      <div class="sub">Central monitoring dashboard · data from API_Central</div>
+      <h1>WaterManagement Central</h1>
+      <div class="sub">Watering stations, irrigations and logs, live from API_Central</div>
     </div>
   </div>
   <div class="grow"></div>
-  <span id="updated" class="faint"></span>
+  <span id="updated" class="faint small"></span>
   <span id="live" class="live">Connecting</span>
+  <span id="who" class="who" hidden>Signed in as admin</span>
+  <button class="btn" id="sign-in" type="button">Sign in</button>
+  <button class="btn ghost" id="sign-out" type="button" hidden>Sign out</button>
 </header>
 
-<main class="page">
-  <div id="banner" class="banner" role="alert" hidden></div>
+<div class="layout">
+  <nav class="sidenav" aria-label="Sections">
+    <a href="#overview" data-nav="overview">Overview</a>
+    <a href="#stations" data-nav="stations">Stations <span class="badge" id="nav-stations"></span></a>
+    <a href="#irrigations" data-nav="irrigations">Irrigations <span class="badge" id="nav-irrigations"></span></a>
+    <a href="#operators" data-nav="operators">Field operators <span class="badge" id="nav-operators"></span></a>
+    <a href="#logs" data-nav="logs">Logs <span class="badge bad" id="nav-logs"></span></a>
+    <a href="#weather" data-nav="weather">Weather</a>
+    <div class="nav-note" id="nav-note">Read-only view. Sign in as admin to control stations.</div>
+  </nav>
 
-  <section class="tiles" id="tiles" aria-label="Summary"></section>
+  <main class="page">
+    <div id="banner" class="banner" role="alert" hidden></div>
 
-  <section class="section" aria-labelledby="h-stations">
-    <div class="section-head"><h2 id="h-stations">Watering stations</h2><span class="count" id="count-stations">0</span></div>
-    <div class="card table-card">
-      <table>
-        <thead><tr>
-          <th>Station</th><th>Location</th><th>Status</th><th>Registration</th><th>Activation</th>
-          <th>Key (token)</th><th>Irrigation</th><th>Fault</th>
-        </tr></thead>
-        <tbody id="stations"></tbody>
-      </table>
+    <section class="view" data-view="overview" aria-labelledby="h-overview">
+      <div class="view-head"><h2 id="h-overview">Overview</h2></div>
+      <div class="tiles" id="tiles"></div>
+      <div class="two-col">
+        <section class="card">
+          <div class="card-head"><h3>Stations</h3><a class="link" href="#stations">Open stations</a></div>
+          <div class="mini-grid" id="overview-stations"></div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h3>Latest problems</h3><a class="link" href="#logs?problems=1">Open logs</a></div>
+          <ol class="log-list compact" id="overview-problems"></ol>
+        </section>
+      </div>
+    </section>
+
+    <section class="view" data-view="stations" aria-labelledby="h-stations" hidden>
+      <div class="view-head">
+        <h2 id="h-stations">Watering stations</h2>
+        <span class="faint small">Only stations registered in WM_Registry are listed.</span>
+      </div>
+      <div class="station-grid" id="stations"></div>
+    </section>
+
+    <section class="view" data-view="irrigations" aria-labelledby="h-irrigations" hidden>
+      <div class="view-head"><h2 id="h-irrigations">Irrigations</h2></div>
+      <section class="card">
+        <div class="card-head"><h3>In progress</h3><span class="count" id="count-live">0</span></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Station</th><th>Requested by</th><th>Status</th><th>Mode</th><th>Elapsed</th><th>Volume</th><th>Flow</th><th></th></tr></thead>
+            <tbody id="irrigations-live"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="card">
+        <div class="card-head">
+          <h3>History</h3>
+          <div class="grow"></div>
+          <label class="inline-field">Station <select id="history-station"><option value="">All</option></select></label>
+          <label class="inline-field">Result
+            <select id="history-status">
+              <option value="">All</option><option value="ENDED">Ended</option>
+              <option value="DENIED">Denied</option>
+            </select>
+          </label>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Requested</th><th>Station</th><th>Requested by</th><th>Result</th><th>Reason</th><th>Mode</th><th>Duration</th><th>Volume</th></tr></thead>
+            <tbody id="irrigations-history"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section class="view" data-view="operators" aria-labelledby="h-operators" hidden>
+      <div class="view-head">
+        <h2 id="h-operators">Field operators</h2>
+        <span class="faint small">Operators appear here once a Field Operator has used their ID.</span>
+      </div>
+      <section class="card">
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Operator</th><th>Presence</th><th>Last seen</th><th>Watering now</th><th>Last request</th></tr></thead>
+            <tbody id="operators"></tbody>
+          </table>
+        </div>
+        <p class="faint small footnote" id="operators-note"></p>
+      </section>
+    </section>
+
+    <section class="view" data-view="logs" aria-labelledby="h-logs" hidden>
+      <div class="view-head">
+        <h2 id="h-logs">Central logs</h2>
+        <div class="grow"></div>
+        <span id="integrity" class="faint small"></span>
+        <button class="btn" id="verify" type="button">Verify integrity</button>
+      </div>
+      <section class="card filters" aria-label="Log filters">
+        <label class="field">Station <select id="f-station"><option value="">All stations</option></select></label>
+        <label class="field">Category <select id="f-category"><option value="">All categories</option></select></label>
+        <label class="field">Result
+          <select id="f-outcome">
+            <option value="">Everything</option>
+            <option value="problems">Problems (failures and alerts)</option>
+            <option value="ALERT">Alerts</option><option value="FAILURE">Failures</option>
+            <option value="SUCCESS">Successes</option><option value="INFO">Information</option>
+          </select>
+        </label>
+        <label class="field">Operator <select id="f-actor"><option value="">Anyone</option></select></label>
+        <label class="field grow">Search <input type="search" id="f-text" placeholder="e.g. leak, authenticated, OP_001"></label>
+        <button class="btn ghost" id="f-clear" type="button">Clear filters</button>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Entries</h3><span class="faint small" id="log-summary"></span></div>
+        <ol class="log-list" id="logs"></ol>
+        <div class="center"><button class="btn" id="load-older" type="button" hidden>Load older entries</button></div>
+      </section>
+    </section>
+
+    <section class="view" data-view="weather" aria-labelledby="h-weather" hidden>
+      <div class="view-head"><h2 id="h-weather">Weather and WM_W alerts</h2></div>
+      <section class="card" id="weather"></section>
+    </section>
+  </main>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<dialog id="signin-dialog">
+  <form id="signin-form">
+    <h2>Sign in as admin</h2>
+    <p class="muted small">Enter the Central admin token (<span class="mono">CENTRAL_ADMIN_TOKEN</span>). It stays on the dashboard server; this page never stores it.</p>
+    <label class="field">Admin token <input type="password" id="signin-token" autocomplete="current-password" required></label>
+    <div class="error-text" id="signin-error"></div>
+    <div class="dialog-actions">
+      <button class="btn" type="button" data-close>Cancel</button>
+      <button class="btn primary" type="submit">Sign in</button>
     </div>
-  </section>
+  </form>
+</dialog>
 
-  <div class="two-col">
-    <section class="section" aria-labelledby="h-irrigations">
-      <div class="section-head"><h2 id="h-irrigations">Ongoing irrigations</h2><span class="count" id="count-irrigations">0</span></div>
-      <div class="card table-card">
-        <table>
-          <thead><tr><th>Station</th><th>Operator</th><th>Status</th><th>Mode</th><th>Elapsed</th><th>Volume</th><th>Flow</th></tr></thead>
-          <tbody id="irrigations"></tbody>
-        </table>
-      </div>
-    </section>
+<dialog id="start-dialog">
+  <form id="start-form">
+    <h2 id="start-title">Start irrigation</h2>
+    <div class="segmented" id="start-mode" role="group" aria-label="Irrigation mode">
+      <button type="button" data-mode="duration" aria-pressed="true">Duration</button>
+      <button type="button" data-mode="volume" aria-pressed="false">Target volume</button>
+      <button type="button" data-mode="manual" aria-pressed="false">Until stopped</button>
+    </div>
+    <label class="field" id="start-amount-field"><span id="start-amount-label">Duration (seconds)</span>
+      <input type="number" id="start-amount" min="1" step="1" value="60">
+    </label>
+    <div class="presets" id="start-presets"></div>
+    <div class="error-text" id="start-error"></div>
+    <div class="dialog-actions">
+      <button class="btn" type="button" data-close>Cancel</button>
+      <button class="btn primary" type="submit">Start irrigation</button>
+    </div>
+  </form>
+</dialog>
 
-    <section class="section" aria-labelledby="h-operators">
-      <div class="section-head"><h2 id="h-operators">Operators</h2><span class="count" id="count-operators">0</span></div>
-      <div class="card table-card">
-        <table>
-          <thead><tr><th>Operator</th><th>State</th><th>Last seen</th><th>Watering</th><th>Last request</th></tr></thead>
-          <tbody id="operators"></tbody>
-        </table>
-      </div>
-    </section>
-  </div>
-
-  <div class="two-col">
-    <section class="section" aria-labelledby="h-events">
-      <div class="section-head"><h2 id="h-events">Errors, incidents and alerts</h2><span class="count" id="count-events">0</span></div>
-      <div class="card"><ol class="feed" id="events"></ol></div>
-    </section>
-
-    <section class="section" aria-labelledby="h-weather">
-      <div class="section-head"><h2 id="h-weather">Weather and WM_W alerts</h2></div>
-      <div class="card" id="weather"></div>
-    </section>
-  </div>
-</main>
+<dialog id="confirm-dialog">
+  <form id="confirm-form">
+    <h2 id="confirm-title"></h2>
+    <p class="muted" id="confirm-text"></p>
+    <div class="dialog-actions">
+      <button class="btn" type="button" data-close>Cancel</button>
+      <button class="btn danger" type="submit" id="confirm-ok">Confirm</button>
+    </div>
+  </form>
+</dialog>
 </body>
 </html>

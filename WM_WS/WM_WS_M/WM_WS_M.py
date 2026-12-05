@@ -4,7 +4,7 @@ import logging
 import sys
 
 from common.security import SecurityConfigurationError, client_tls_context
-from common.web_console import start_console
+from common.web_console import ApiError, ApiRequest, start_console
 
 from .central_client import CentralClient
 from .config import parse_args
@@ -21,6 +21,13 @@ def configure_logging() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+
+
+def _text(request: ApiRequest, name: str) -> str | None:
+    value = (request.body or {}).get(name)
+    if value is not None and not isinstance(value, str):
+        raise ApiError(400, f"{name} must be text")
+    return value
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -61,7 +68,10 @@ def main(argv: list[str] | None = None) -> int:
                             {"title": f"WM_WS_M {config.ws_id}", "component": "monitor", "wsId": config.ws_id},
                             {("GET", "/api/status"): lambda _request: monitor.status(),
                              ("GET", "/api/registry"): lambda _request: monitor.registration_status(),
-                             ("POST", "/api/registry/register"): lambda _request: monitor.registry_register(),
+                             ("POST", "/api/registry/register"): lambda request: monitor.registry_register(
+                                 _text(request, "location"), _text(request, "enrollment_token")),
+                             ("POST", "/api/registry/location"): lambda request: monitor.update_location(
+                                 _text(request, "location")),
                              ("POST", "/api/registry/unregister"): lambda _request: monitor.registry_unregister(),
                              ("POST", "/api/central/authenticate"): lambda _request: monitor.authenticate_now()},
                             monitor.status)

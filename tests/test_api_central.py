@@ -198,7 +198,102 @@ class ApiCentralTests(DatabaseTestCase):
         status, body = self.call("GET", "/api/v1/summary")
         self.assertEqual(status, 200)
         self.assertEqual(body["overview"]["stations"], 2)
-        self.assertEqual(body["operators"], {"field": 2, "active": 2})
+        self.assertEqual(body["operators"], {"authorised": 2, "seen": 0, "online": 0})
+        self.db.touch_operator("OP_001", "10.0.0.9")
+        _, body = self.call("GET", "/api/v1/summary")
+        self.assertEqual(body["operators"]["seen"], 1)
+
+    def test_unregistered_stations_are_hidden(self) -> None:
+        with self.db.transaction() as conn:
+            conn.execute("INSERT INTO watering_stations (ws_id, location, admin_state, registered_at) "
+                         "VALUES ('WS_OLD', 'Nowhere', 'ACTIVE', '2026-01-01T00:00:00Z')")
+        self.db.registry_unregister("WS_002")
+        _, body = self.call("GET", "/api/v1/stations")
+        self.assertEqual([s["station_id"] for s in body["stations"]], ["WS_001"])
+        _, summary = self.call("GET", "/api/v1/summary")
+        self.assertEqual(summary["overview"]["stations"], 1)
+        self.assertEqual(self.call("GET", "/api/v1/stations/WS_OLD")[0], 404)
+        status, body = self.call("PUT", "/api/v1/stations/WS_OLD/activation", {"state": "BLOCKED"}, token=ADMIN_TOKEN)
+        self.assertEqual(status, 404)
+        _, meta = self.call("GET", "/api/v1/meta")
+        self.assertEqual(meta["stations"], ["WS_001"])
+
+    def test_operators_show_seen_and_online(self) -> None:
+        _, body = self.call("GET", "/api/v1/operators")
+        self.assertFalse(any(o["seen"] for o in body["operators"]))
+        self.db.touch_operator("OP_002", "10.0.0.9")
+        _, body = self.call("GET", "/api/v1/operators")
+        seen = {o["operator_id"]: o for o in body["operators"] if o["seen"]}
+        self.assertEqual(list(seen), ["OP_002"])
+        self.assertIn("online", seen["OP_002"])
+        self.assert_no_secrets(body)
+
+    def test_whoami_reports_the_scope(self) -> None:
+        self.assertEqual(self.call("GET", "/api/v1/whoami")[1], {"scope": "read"})
+        self.assertEqual(self.call("GET", "/api/v1/whoami", token=ADMIN_TOKEN)[1], {"scope": "admin"})
+        self.assertEqual(self.call("GET", "/api/v1/whoami", token="nope")[0], 401)
+
+    def test_admin_starts_and_stops_irrigation(self) -> None:
+        status, body = self.call("POST", "/api/v1/stations/WS_001/irrigation", {"duration_seconds": 30},
+                                 token=ADMIN_TOKEN)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["results"][0]["status"], "AUTHORIZED")
+        record = self.db.live_irrigations()["WS_001"]
+        self.assertEqual((record.operator_id, record.requested_duration_s), ("CENTRAL", 30))
+        status, body = self.call("DELETE", "/api/v1/stations/WS_001/irrigation", token=ADMIN_TOKEN)
+        self.assertEqual(status, 200, body)
+        sent = [m for _, m, _ in self.publisher.records] + [m for _, _, _, m in self.db.pending_outgoing()]
+        self.assertIn("STOP_IRRIGATION", [m["event_type"] for m in sent])
+        commands = [e["details"]["command"] for e in reversed(self.audit_actions("API_COMMAND"))]
+        self.assertEqual(commands, ["start", "stop"])
+        _, events = self.call("GET", "/api/v1/events?all=1&category=API")
+        self.assertIn("Admin (Front) started irrigation on WS_001 for 30 s",
+                      [e["message"] for e in events["entries"]])
+
+    def test_irrigation_validation_and_read_token(self) -> None:
+        self.assertEqual(self.call("POST", "/api/v1/stations/WS_001/irrigation", {"duration_seconds": 5})[0], 403)
+        self.assertEqual(self.call("POST", "/api/v1/stations/WS_001/irrigation", {"duration_seconds": -1},
+                                   token=ADMIN_TOKEN)[0], 400)
+        self.assertEqual(self.call("POST", "/api/v1/stations/WS_001/irrigation", {"speed": 1},
+                                   token=ADMIN_TOKEN)[0], 400)
+        self.assertEqual(self.call("POST", "/api/v1/stations/WS_001/irrigation",
+                                   {"duration_seconds": 5, "target_volume_liters": 2}, token=ADMIN_TOKEN)[0], 400)
+        self.assertEqual(self.call("DELETE", "/api/v1/stations/WS_001/irrigation", token=ADMIN_TOKEN)[0], 409)
+        self.assertEqual(self.call("POST", "/api/v1/stations/all/irrigation", {}, token=ADMIN_TOKEN)[0], 400)
+
+    def test_until_stopped_irrigation_with_empty_body(self) -> None:
+        status, body = self.call("POST", "/api/v1/stations/WS_001/irrigation", {}, token=ADMIN_TOKEN)
+        self.assertEqual(status, 200, body)
+        record = self.db.live_irrigations()["WS_001"]
+        self.assertIsNone(record.requested_duration_s)
+
+    def test_event_filters(self) -> None:
+        self.call("GET", "/api/v1/stations", token="nope")
+        self.state.audit("STATION", "WS_FAULT", "ALERT", ws_id="WS_002", fault="LEAK")
+        self.state.audit("STATION", "WS_FAULT_RESOLVED", "INFO", ws_id="WS_001")
+        _, body = self.call("GET", "/api/v1/events?all=1&ws_id=WS_002")
+        self.assertTrue(body["entries"] and all(e["ws_id"] == "WS_002" for e in body["entries"]))
+        _, body = self.call("GET", "/api/v1/events?category=STATION&outcome=INFO")
+        self.assertEqual([e["action"] for e in body["entries"]], ["WS_FAULT_RESOLVED"])
+        _, body = self.call("GET", "/api/v1/events?all=1&q=fault%20on%20ws_002")
+        self.assertEqual([e["message"] for e in body["entries"]], ["Fault on WS_002: LEAK"])
+        _, body = self.call("GET", "/api/v1/events?all=1&q=127.0.0.1")
+        self.assertEqual(body["entries"], [], "IP addresses must not be searchable")
+        _, everything = self.call("GET", "/api/v1/events?all=1")
+        newest = everything["entries"][0]["audit_id"]
+        _, older = self.call("GET", f"/api/v1/events?all=1&before={newest}")
+        self.assertTrue(all(e["audit_id"] < newest for e in older["entries"]))
+        self.assertEqual(self.call("GET", "/api/v1/events?category=NOPE")[0], 400)
+        self.assertEqual(self.call("GET", "/api/v1/events?outcome=NOPE")[0], 400)
+        self.assert_no_secrets(everything)
+
+    def test_verify_and_meta(self) -> None:
+        status, body = self.call("GET", "/api/v1/events/verify")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        _, meta = self.call("GET", "/api/v1/meta")
+        self.assertIn("IRRIGATION", meta["categories"])
+        self.assertIn("ALERT", meta["outcomes"])
 
 
     def test_admin_blocks_and_activates_with_put(self) -> None:
@@ -224,7 +319,7 @@ class ApiCentralTests(DatabaseTestCase):
         self.assertEqual(self.call("PUT", "/api/v1/stations/WS_001/activation", {"state": "BLOCKED"},
                                    token=ADMIN_TOKEN, headers={"Idempotency-Key": "nope"})[0], 400)
         self.assertEqual(self.call("PUT", "/api/v1/stations/WS_001", {"state": "BLOCKED"}, token=ADMIN_TOKEN)[0], 404)
-        self.assertEqual(self.call("POST", "/api/v1/stations", {}, token=ADMIN_TOKEN)[0], 405)
+        self.assertEqual(self.call("POST", "/api/v1/stations", {}, token=ADMIN_TOKEN)[0], 404)
 
     def test_delete_key_restores_keys_and_takes_station_offline(self) -> None:
         status, body = self.call("DELETE", "/api/v1/stations/WS_001/key", token=ADMIN_TOKEN)

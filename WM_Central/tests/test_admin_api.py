@@ -126,32 +126,17 @@ class CentralAdminApiTests(DatabaseTestCase):
         code, _ = self.call("GET", "/v1/stations", forwarded_proto="https")
         self.assertEqual(code, 200)
 
-    def test_live_panel_page_is_public_but_its_events_require_the_token(self) -> None:
+    def test_release1_panel_is_gone_but_events_still_require_the_token(self) -> None:
         from common.event_panel import reset_feed
         feed = reset_feed()
         feed.record("IN", "WM_FO OP_001", "ACTIVATION_REQUEST", ws_id="WS_001", request_id="r1")
-        with urlopen(self.base_url + "/panel", timeout=3) as response:
-            page = response.read().decode()
-            self.assertIn("text/html", response.headers["Content-Type"])
-        self.assertIn('"requiresToken": true', page)
-        self.assertNotIn("very-secret-test-token", page)
+        for path in ("/panel", "/static/central.js", "/static/console.css", "/v1/stream"):
+            with self.subTest(path=path):
+                self.assertEqual(self.call("GET", path)[0], 404)
         self.assertEqual(self.call("GET", "/v1/events", token=None)[0], 401)
         code, body = self.call("GET", "/v1/events?after=0")
         self.assertEqual(code, 200)
         self.assertEqual([e["event"] for e in body["events"]], ["ACTIVATION_REQUEST"])
-        self.assertEqual(self.call("GET", f"/v1/events?after={body['last']}")[1]["events"], [])
-
-    def test_console_assets_are_public_and_never_contain_data(self) -> None:
-        with urlopen(self.base_url + "/static/central.js", timeout=3) as response:
-            self.assertIn("javascript", response.headers["Content-Type"])
-            self.assertIn("default-src 'self'", response.headers["Content-Security-Policy"])
-            script = response.read().decode()
-        self.assertNotIn("innerHTML", script)
-        for path in ("/static/../admin_api.py", "/static/missing.js", "/static/central.html"):
-            with self.subTest(path=path):
-                with self.assertRaises(HTTPError) as caught:
-                    urlopen(self.base_url + path, timeout=3)
-                self.assertEqual(caught.exception.code, 404)
 
     def test_console_read_endpoints_require_the_token(self) -> None:
         for path in ("/v1/overview", "/v1/irrigations", "/v1/stations"):
@@ -191,20 +176,6 @@ class CentralAdminApiTests(DatabaseTestCase):
         self.assertEqual(station["irrigation"]["request_id"], live_id)
         self.assertEqual(set(self.call("GET", "/v1/irrigations?scope=live")[1]), {"live"})
         self.assertEqual(self.call("GET", "/v1/irrigations?scope=bogus")[0], 400)
-
-    def test_live_stream_requires_the_token_and_pushes_central_state(self) -> None:
-        self.assertEqual(self.call("GET", "/v1/stream", token=None)[0], 401)
-        request = Request(self.base_url + "/v1/stream",
-                          headers={"Authorization": "Bearer very-secret-test-token"})
-        with urlopen(request, timeout=3) as response:
-            self.assertIn("text/event-stream", response.headers["Content-Type"])
-            raw = b""
-            while b"event: state" not in raw:
-                raw += response.read1(65536)
-        state_block = raw.split(b"event: state\ndata: ", 1)[1].split(b"\n\n", 1)[0]
-        state = json.loads(state_block)
-        self.assertEqual([row["station_id"] for row in state["stations"]], ["WS_001", "WS_002"])
-        self.assertEqual(set(state), {"overview", "stations", "irrigations", "audit"})
 
     def test_operator_list_endpoint_is_gone(self) -> None:
         code, _body = self.call("GET", "/v1/operators")

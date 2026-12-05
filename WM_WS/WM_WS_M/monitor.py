@@ -11,6 +11,7 @@ from typing import Any
 
 from common import protocol
 from common.event_panel import feed
+from common.security import clean_location
 from .central_client import CentralClient
 from .config import MonitorConfig
 from .registry_client import CredentialStore, RegistryClient, RegistryError
@@ -160,7 +161,7 @@ class WateringStationMonitor:
         last = snapshot["health"][-1] if snapshot["health"] else None
         return {
             "ws_id": self.config.ws_id,
-            "location": self.config.location,
+            "location": self.location,
             "central_address": f"{self.config.central_host}:{self.config.central_port}",
             "engine_port": self.config.engine_port,
             "health_interval": self.config.health_interval,
@@ -318,46 +319,76 @@ class WateringStationMonitor:
             return True
         return bool(getattr(self.central_client, "auth_blocked", False))
 
+    @property
+    def location(self) -> str:
+        stored = self.credential_store.load() if self.credential_store is not None else None
+        if stored and stored.get("ws_id") == self.config.ws_id and stored.get("location"):
+            return str(stored["location"])
+        return getattr(self.central_client, "location", "") or self.config.location
+
     def registration_status(self) -> dict[str, Any]:
         stored = self.credential_store.load() if self.credential_store is not None else None
         has_credential = bool(stored and stored.get("ws_id") == self.config.ws_id)
         return {
+            "ws_id": self.config.ws_id,
             "registered": has_credential,
-            "location": (stored or {}).get("location") or self.config.location,
-            "registered_at": (stored or {}).get("registered_at"),
+            "location": self.location,
+            "registered_at": (stored or {}).get("registered_at") if has_credential else None,
             "registry_url": getattr(self.registry_client, "base_url", None),
+            "central_address": f"{self.config.central_host}:{self.config.central_port}",
             "credential_file": str(self.credential_store.path) if self.credential_store else None,
+            "enrollment_token_configured": bool(self.enrollment_token),
             "authenticated": bool(self._central_up),
             "key_version": (getattr(self.central_client, "station_key", None) or (None,))[0],
             "engine_key_version": self._engine_key_version,
             "last_auth_failure": getattr(self.central_client, "last_auth_failure", None),
         }
 
-    def registry_register(self) -> dict[str, Any]:
+    def registry_register(self, location: str | None = None, enrollment_token: str | None = None) -> dict[str, Any]:
         if self.registry_client is None or self.credential_store is None:
             return {"ok": False, "error": "WM_Registry is not configured (--registry-url)"}
-        ws_id, location = self.config.ws_id, getattr(self.central_client, "location", "") or self.config.location
-        if not location:
-            return {"ok": False, "error": "a location is required (--location)"}
+        ws_id = self.config.ws_id
+        wanted = location.strip() if isinstance(location, str) and location.strip() else self.location
+        if not wanted:
+            return {"ok": False, "error": "a location is required"}
+        clean = clean_location(wanted)
+        if clean is None:
+            return {"ok": False, "error": "the location must be 1-128 printable characters"}
         current = self.credential_store.credential(ws_id)
+        token = enrollment_token.strip() if isinstance(enrollment_token, str) and enrollment_token.strip() else self.enrollment_token
+        if current is None and not token:
+            return {"ok": False, "error": "enrollment token required"}
         try:
             status, body = self.registry_client.register(
-                ws_id, location, enrollment_token=None if current else self.enrollment_token, credential=current)
+                ws_id, clean, enrollment_token=None if current else token, credential=current)
         except RegistryError as exc:
             LOGGER.error("Registration of %s failed: %s", ws_id, exc)
             feed().record("IN", "WM_Registry", "REGISTER_FAILED", ws_id=ws_id, detail=str(exc))
-            return {"ok": False, "error": str(exc)}
+            return {"ok": False, "error": _registry_error(exc, updating=current is not None)}
         if status == 201 and isinstance(body.get("credential"), str):
             self.credential_store.save({
-                "ws_id": ws_id, "location": location, "credential": body["credential"],
+                "ws_id": ws_id, "location": clean, "credential": body["credential"],
                 "registered_at": body.get("registered_at"), "registry_url": self.registry_client.base_url,
             })
             LOGGER.info("WS %s registered in WM_Registry; credential saved to %s", ws_id, self.credential_store.path)
-            feed().record("IN", "WM_Registry", "REGISTERED", ws_id=ws_id, detail=f"credential saved, location {location}")
+            feed().record("IN", "WM_Registry", "REGISTERED", ws_id=ws_id, detail=f"credential saved, location {clean}")
         else:
-            feed().record("IN", "WM_Registry", "REGISTRATION_UPDATED", ws_id=ws_id, detail=f"location {location}")
+            stored = self.credential_store.load() or {}
+            self.credential_store.save({**stored, "location": clean})
+            LOGGER.info("WS %s location updated in WM_Registry: %s", ws_id, clean)
+            feed().record("IN", "WM_Registry", "REGISTRATION_UPDATED", ws_id=ws_id, detail=f"location {clean}")
+        self.central_client.location = clean
+        if current is not None and self._central_up:
+            return {"ok": True, "registered": True, "location": clean, "authenticated": True}
         result = self.authenticate_now()
-        return {"ok": True, "registered": True, "location": location, "authenticated": result["authenticated"]}
+        return {"ok": True, "registered": True, "location": clean, "authenticated": result["authenticated"]}
+
+    def update_location(self, location: str | None) -> dict[str, Any]:
+        if self.credential_store is None or self.credential_store.credential(self.config.ws_id) is None:
+            return {"ok": False, "error": "this station is not registered"}
+        if not isinstance(location, str) or not location.strip():
+            return {"ok": False, "error": "a location is required"}
+        return self.registry_register(location=location)
 
     def registry_unregister(self) -> dict[str, Any]:
         if self.registry_client is None or self.credential_store is None:
@@ -441,6 +472,19 @@ class WateringStationMonitor:
         self._central_down_monotonic = None
         self._central_down_reason = ""
         self._reconnect_attempts = 0
+
+
+def _registry_error(exc: RegistryError, *, updating: bool) -> str:
+    if exc.status is None:
+        return str(exc)  
+    if exc.status == 401:
+        return ("WM_Registry rejected this station's credential; unregister and register again" if updating
+                else "wrong enrollment token")
+    if exc.status == 409:
+        return "this station ID is already registered (by another Monitor or an old credential)"
+    if exc.status == 400:
+        return f"WM_Registry refused the data: {exc.error}"
+    return str(exc)
 
 
 def _clock(timestamp: str | None) -> str:

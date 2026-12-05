@@ -368,8 +368,13 @@ class Database:
         row = self._one("SELECT * FROM watering_stations WHERE ws_id = ?", (ws_id,))
         return _station(row) if row else None
 
-    def list_stations(self) -> list[Station]:
-        return [_station(row) for row in self._all("SELECT * FROM watering_stations ORDER BY ws_id")]
+    def list_stations(self, registered_only: bool = False) -> list[Station]:
+        if registered_only:
+            sql = ("SELECT s.* FROM watering_stations s "
+                   "JOIN station_credentials c ON c.ws_id = s.ws_id ORDER BY s.ws_id")
+        else:
+            sql = "SELECT * FROM watering_stations ORDER BY ws_id"
+        return [_station(row) for row in self._all(sql)]
 
     def set_admin_state(self, ws_id: str, state: AdminState, outgoing: list[tuple[str, str, str | None, dict[str, Any]]] | None = None) -> bool:
         with self.transaction() as conn:

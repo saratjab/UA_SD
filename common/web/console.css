@@ -319,3 +319,19 @@ details.collapsible[open] > summary .chev { transform: rotate(90deg); }
 .chip.s-QUEUED, .chip.s-CANCELLED { background: var(--off-soft); color: var(--off); }
 .chip.s-SKIPPED, .chip.s-SEND_FAILED { background: var(--bad-soft); color: var(--bad); }
 @media (prefers-reduced-motion: reduce) { .chip.s-SENT::before, .chip.s-RUNNING::before { animation: none; } }
+
+/* ---------- Monitor: registration page and station panel ---------- */
+.small { font-size: 12.5px; }
+.no-margin { margin: 0; }
+.align-start { align-items: start; }
+.gap-14 { gap: 14px; }
+.filter-row { margin: 10px 0; }
+.empty.flush { border: 0; border-radius: 0; }
+.register-card { padding: 28px; gap: 18px; }
+.register-title { font-size: 21px; margin: 4px 0 6px; }
+.register-lead { margin: 0; font-size: 13px; }
+.small-caps { font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; }
+.register-meta { padding-top: 14px; border-top: 1px solid var(--line); font-size: 12px; }
+.station-head { display: flex; flex-direction: column; gap: 22px; }
+.settings-actions { padding-top: 12px; border-top: 1px dashed var(--line); }
+#location-form .row input { min-width: 0; }

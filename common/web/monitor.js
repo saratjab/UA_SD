@@ -1,9 +1,11 @@
 (function () {
   "use strict";
   const { el, $, replace } = WM;
+  const wsId = WM.config.wsId || "?";
 
   $("#brand-mark").appendChild(WM.svg(["M3 12h4l3-8 4 16 3-8h4"]));
-  $("#station-sub").textContent = "Station " + (WM.config.wsId || "?");
+  $("#station-sub").textContent = "Station " + wsId;
+  $("#register-ws").textContent = wsId;
 
   function kv(container, rows) {
     replace(container, rows.flatMap(([k, v, cls]) => [el("dt", { text: k }), el("dd", { class: cls || "", text: v })]));
@@ -11,34 +13,105 @@
   function banner(kind, title, body) {
     return el("div", { class: "banner " + kind }, el("div", {}, el("div", { class: "title", text: title }), el("div", { class: "body", text: body })));
   }
+  const chip = (cls, text) => el("span", { class: "chip " + cls, text });
 
-  function render(s) {
+  let lastRegistered = null;
+  let locationEdited = false;
+  let registerPrefilled = false;
+
+  function renderRegister(s, reg) {
+    if (!registerPrefilled || !$("#register-location").value) {
+      $("#register-location").value = reg.location || "";
+      registerPrefilled = true;
+    }
+    const tokenSet = reg.enrollment_token_configured;
+    $("#register-token").required = !tokenSet;
+    $("#register-token").placeholder = tokenSet ? "Optional: already configured on this station" : "Required";
+    $("#register-token-hint").textContent = tokenSet
+      ? "This station already has REGISTRY_ENROLLMENT_TOKEN configured, so you can leave this empty."
+      : "Given by the WaterManagement administrator (REGISTRY_ENROLLMENT_TOKEN).";
+    $("#register-submit").disabled = !reg.registry_url;
+    if (!reg.registry_url) $("#register-error").textContent = "WM_Registry is not configured: start the Monitor with --registry-url (or REGISTRY_URL).";
+    kv($("#register-meta"), [
+      ["Station ID", wsId + " (from the start command)", "mono"],
+      ["WM_Registry", reg.registry_url || "not configured", "mono"],
+      ["WM_Central", s.central_address, "mono"],
+      ["Engine", s.engine.connected ? "connected" : "waiting for WM_WS_E on port " + s.engine_port],
+    ]);
+  }
+
+  $("#register-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = $("#register-submit");
+    $("#register-error").textContent = "";
+    button.disabled = true;
+    button.textContent = "Registering…";
+    try {
+      const result = await WM.api("api/registry/register", {
+        method: "POST",
+        body: { location: $("#register-location").value.trim(), enrollment_token: $("#register-token").value },
+      });
+      if (result && result.ok === false) {
+        $("#register-error").textContent = describeError(result.error);
+        return;
+      }
+      $("#register-token").value = "";
+      WM.toast("Station registered", "ok", result.authenticated ? "Authenticated with WM_Central" : "Registered, but WM_Central has not accepted the session yet; it keeps retrying.");
+    } catch (error) {
+      $("#register-error").textContent = describeError(error.message);
+    } finally {
+      button.disabled = false;
+      button.textContent = "Register station";
+    }
+  });
+
+  function describeError(error) {
+    const text = String(error || "");
+    if (text === "enrollment token required") return "Enter the enrollment token.";
+    if (text === "wrong enrollment token") return "Wrong enrollment token.";
+    if (text.startsWith("WM_Registry unreachable")) return "WM_Registry is unreachable. Check REGISTRY_URL and the CA certificate. (" + text + ")";
+    if (text === "component unreachable") return "This Monitor is not responding.";
+    return text.charAt(0).toUpperCase() + text.slice(1) + ".";
+  }
+
+  function overallChip(s) {
+    if (s.central.connected === false) return chip("bad", "Central unreachable");
+    if (!s.engine.connected) return chip("warn", "Engine not connected");
+    if (s.last_health && !s.last_health.ok) return chip("bad", "Engine fault");
+    if (s.central.connected === true) return chip("ok", "Online");
+    return chip("info", "Connecting");
+  }
+
+  function renderPanel(s, reg) {
     const engineUp = s.engine.connected;
     const last = s.last_health;
     const healthy = engineUp && last && last.ok;
     const central = s.central.connected;
 
-    const reg = s.registration || {};
     const banners = [];
-    if (reg.registered === false) banners.push(banner("bad", "Station not registered", "This station has no WM_Registry credential, so WM_Central will not accept it. Use \"Register\" below (or menu option 1)."));
-    else if (central === false && reg.last_auth_failure === "keys_revoked") banners.push(banner("bad", "WM_Central restored (revoked) this station's keys", "The station is offline. Press \"Authenticate with Central\" (menu option 3) to authenticate again and receive a new encryption key."));
-    else if (central === false && ["bad_proof", "not_registered"].includes(reg.last_auth_failure)) banners.push(banner("bad", "WM_Central rejected the credential", "Reason: " + reg.last_auth_failure + ". Register again (the key may have been revoked), then authenticate."));
-    else if (central === false) banners.push(banner("bad", "Unable to connect to WM_Central", "This Monitor lost WM_Central" + (s.central.down_since ? " at " + WM.time(s.central.down_since) : "") + " and keeps retrying every second. A running irrigation continues until it ends; the Engine refuses new waterings until Central is back."));
-    if (!engineUp) banners.push(banner("warn", "Engine not connected", "Waiting for WM_WS_E to connect. Central is told the station is faulted while no Engine is supervised."));
+    if (central === false && reg.last_auth_failure === "keys_revoked") banners.push(banner("bad", "WM_Central restored (revoked) this station's keys", "The station is offline. Press \"Re-authenticate with Central\" to receive a new encryption key."));
+    else if (central === false && ["bad_proof", "not_registered"].includes(reg.last_auth_failure)) banners.push(banner("bad", "WM_Central rejected this station's credential", "Reason: " + WM.reason(reg.last_auth_failure) + ". Unregister and register the station again."));
+    else if (central === false) banners.push(banner("bad", "Unable to connect to WM_Central", "Lost" + (s.central.down_since ? " at " + WM.time(s.central.down_since) : "") + "; retrying every second. A running irrigation continues until it ends; new waterings are refused until Central is back."));
+    if (!engineUp) banners.push(banner("warn", "Engine not connected", "Waiting for WM_WS_E to connect on port " + s.engine_port + ". Central sees the station as faulted until an Engine is supervised."));
     else if (last && !last.ok) banners.push(banner("bad", "Engine reported a fault", (last.fault ? WM.reason(last.fault) + ": " : "") + (last.detail || "health check failed")));
     replace($("#banners"), banners);
 
+    $("#head-ws").textContent = s.ws_id;
+    $("#head-location").textContent = s.location || "—";
+    replace($("#head-chips"), [overallChip(s),
+      reg.key_version ? chip("info", "AES key v" + reg.key_version) : chip("plain", "no key yet")]);
+    replace($("#overall"), []);
+
     WM.chain($("#chain"), [
-      { icon: "E", name: "Engine (WM_WS_E)", state: !engineUp ? "not connected" : healthy ? "healthy" : "fault",
-        },
+      { icon: "E", name: "Engine (WM_WS_E)", state: !engineUp ? "not connected" : healthy ? "healthy" : "fault" },
       { icon: "M", name: "Monitor " + s.ws_id, state: s.location || "—", self: true,
         link: { ok: engineUp ? healthy : false, tag: "health checks" } },
-      { icon: "C", name: "Central", state: central === true ? "registered" : central === false ? "unreachable" : "connecting",
-        link: { ok: central, tag: "socket " + s.central_address } },
+      { icon: "C", name: "Central", state: central === true ? "authenticated" : central === false ? "unreachable" : "connecting",
+        link: { ok: central, tag: "TLS socket " + s.central_address } },
     ]);
 
     replace($("#heartbeat"), s.health.map((h) => el("i", { class: h.ok ? "ok" : "bad", title: "#" + h.sequence + " " + (h.ok ? "OK" : "KO") + " at " + WM.time(h.time) })));
-    replace($("#health-chip"), !engineUp ? WM.chip("DISCONNECTED", "No Engine") : healthy ? el("span", { class: "chip ok", text: "OK" }) : el("span", { class: "chip bad", text: "KO" }));
+    replace($("#health-chip"), !engineUp ? WM.chip("DISCONNECTED", "No Engine") : healthy ? chip("ok", "OK") : chip("bad", "KO"));
     $("#health-sub").textContent = s.health.length ? "last " + s.health.length + " checks, every " + s.health_interval + " s" : "no checks yet";
     kv($("#health-kv"), [
       ["Engine session", engineUp ? "connected since " + WM.time(s.engine.since) : s.engine.since ? "lost at " + WM.time(s.engine.since) : "never connected"],
@@ -48,48 +121,81 @@
     ]);
     replace($("#fault"), s.fault_active ? el("div", { class: "fault", text: "Fault reported to Central" + (last && last.fault ? ": " + WM.reason(last.fault) : "") + ". It is cleared once the Engine answers OK again." }) : null);
 
-    replace($("#central-chip"), central === true ? el("span", { class: "chip ok", text: "Registered" }) : central === false ? el("span", { class: "chip bad", text: "Unreachable" }) : WM.chip("PENDING", "Connecting"));
+    replace($("#central-chip"), central === true ? chip("ok", "Authenticated") : central === false ? chip("bad", "Unreachable") : WM.chip("PENDING", "Connecting"));
     kv($("#central-kv"), [
       ["Central address", s.central_address, "mono"],
-      ["Station", s.ws_id + (s.location ? " · " + s.location : "")],
-      ["Last check", s.central.checked_at ? WM.ago(s.central.checked_at) : "—"],
-      ["Session", "#" + (s.central.session || 0)],
-      ["Engine told", central === false ? "Central unreachable — no new starts" : "Central reachable"],
+      ["Authentication", reg.authenticated ? "challenge-response over TLS" : "not authenticated" + (reg.last_auth_failure ? " · " + WM.reason(reg.last_auth_failure) : "")],
+      ["Encryption key", reg.key_version ? "AES-256-GCM v" + reg.key_version + " (memory only)" : "none"],
+      ["Engine key", reg.engine_key_version ? "v" + reg.engine_key_version + (reg.engine_key_version === reg.key_version ? " · in sync" : " · updating") : "none"],
+      ["Session", "#" + (s.central.session || 0) + (s.central.checked_at ? " · checked " + WM.ago(s.central.checked_at) : "")],
     ]);
     WM.outages($("#outages"), s.central.outages, central === false ? s.central.down_since : null);
 
-    replace($("#registry-chip"), reg.registered ? el("span", { class: "chip ok", text: "Registered" }) : el("span", { class: "chip bad", text: "Not registered" }));
+    replace($("#registry-chip"), chip("ok", "Registered"));
     kv($("#registry-kv"), [
+      ["Station ID", s.ws_id, "mono"],
+      ["Location", s.location || "—"],
+      ["Registered at", reg.registered_at ? new Date(reg.registered_at).toLocaleString() : "—"],
       ["WM_Registry", reg.registry_url || "not configured", "mono"],
-      ["Location", reg.location || "—"],
-      ["Registered at", reg.registered_at ? WM.time(reg.registered_at) : "—"],
-      ["Authenticated with Central", reg.authenticated ? "yes (challenge-response over TLS)" : "no" + (reg.last_auth_failure ? " · " + reg.last_auth_failure : "")],
-      ["Encryption key", reg.key_version ? "AES-256-GCM v" + reg.key_version + " (from Central, memory only)" : "none"],
-      ["Engine key", reg.engine_key_version ? "v" + reg.engine_key_version + (reg.engine_key_version === reg.key_version ? " · in sync" : " · updating") : "none"],
       ["Credential file", reg.credential_file || "—", "mono"],
     ]);
-    $("#registry-register").disabled = !reg.registry_url;
-    $("#registry-unregister").disabled = !reg.registered;
+    if (!locationEdited) $("#location-input").value = s.location || "";
   }
+
+  function render(s) {
+    const reg = s.registration || {};
+    const registered = Boolean(reg.registered);
+    $("#register-view").hidden = registered;
+    $("#panel-view").hidden = !registered;
+    if (registered) renderPanel(s, reg);
+    else {
+      replace($("#overall"), [chip("bad", "Not registered")]);
+      renderRegister(s, reg);
+    }
+    if (lastRegistered === true && !registered) {
+      registerPrefilled = false;
+      $("#register-error").textContent = "";
+    }
+    lastRegistered = registered;
+  }
+
+  $("#location-input").addEventListener("input", () => { locationEdited = true; });
+  $("#location-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = $("#location-submit");
+    $("#location-error").textContent = "";
+    button.disabled = true;
+    try {
+      const result = await WM.api("api/registry/location", { method: "POST", body: { location: $("#location-input").value.trim() } });
+      if (result && result.ok === false) $("#location-error").textContent = describeError(result.error);
+      else {
+        locationEdited = false;
+        WM.toast("Location updated", "ok", result.location);
+      }
+    } catch (error) {
+      $("#location-error").textContent = describeError(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
 
   async function action(button, path, okText) {
     button.disabled = true;
     try {
       const result = await WM.api(path, { method: "POST", body: {} });
-      if (result && result.ok === false) WM.toast("Not done", "bad", result.error || "");
-      else WM.toast(okText, "ok", result && result.authenticated === false ? "registered, but Central did not accept the session yet" : "");
+      if (result && result.ok === false) WM.toast("Not done", "bad", describeError(result.error));
+      else WM.toast(okText, "ok");
     } catch (error) {
-      WM.toast("Request failed", "bad", error.message);
+      WM.toast("Request failed", "bad", describeError(error.message));
     } finally {
       button.disabled = false;
     }
   }
-  $("#registry-register").addEventListener("click", (e) => action(e.currentTarget, "api/registry/register", "Registered with WM_Registry"));
   $("#central-authenticate").addEventListener("click", (e) => action(e.currentTarget, "api/central/authenticate", "Authenticated with WM_Central"));
   $("#registry-unregister").addEventListener("click", async (e) => {
     const button = e.currentTarget;
-    const yes = await WM.confirm({ title: "Unregister this station?", message: "The credential is deleted and WM_Central drops the station. It must register again to come back online.", confirmText: "Unregister", danger: true });
-    if (yes) action(button, "api/registry/unregister", "Unregistered");
+    const yes = await WM.confirm({ title: "Unregister " + wsId + "?", message: "The credential and encryption key are deleted, WM_Central drops the station at once (a running irrigation ends), and this page goes back to the registration form.", confirmText: "Unregister", danger: true });
+    if (yes) action(button, "api/registry/unregister", "Station unregistered");
   });
 
   WM.stream({

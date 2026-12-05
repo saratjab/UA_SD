@@ -43,21 +43,21 @@ def format_station_table(views: list[StationView]) -> str:
 
 
 def log_station_table(logger: logging.Logger, state: StateManager) -> None:
-    logger.info("Registered stations:\n%s", format_station_table(state.snapshot()))
+    logger.info("Registered stations:\n%s", format_station_table(state.snapshot(registered_only=True)))
 
 
 def monitor_loop(state: StateManager, stop: threading.Event, interval: float = 1.0) -> None:
     logger = logging.getLogger("wm_central.monitor")
     previous: str | None = None
     while not stop.wait(interval):
-        current = format_station_table(state.snapshot())
+        current = format_station_table(state.snapshot(registered_only=True))
         if current != previous:
             logger.info("Live station panel:\n%s", current)
             previous = current
 
 
 def select_station_ids(selection: str, state: StateManager) -> list[str]:
-    stations = state.snapshot()
+    stations = state.snapshot(registered_only=True)
     if selection.strip().lower() == "all":
         return [station.ws_id for station in stations]
     wanted = selection.strip()
@@ -179,7 +179,7 @@ def execute_menu_choice(
     if choice == "0":
         return False
     if choice == "1":
-        logger.info("Station status:\n%s", format_station_table(state.snapshot()))
+        logger.info("Station status:\n%s", format_station_table(state.snapshot(registered_only=True)))
         return True
     if choice in {"8", "9"}:
         return _stop_from_menu(choice == "9", state, service, logger, read)
@@ -194,9 +194,9 @@ def execute_menu_choice(
     action = {"2": "START", "3": "START", "4": "BLOCK", "5": "BLOCK", "6": "ACTIVATE", "7": "ACTIVATE"}[choice]
     all_stations = choice in {"3", "5", "7"}
     if all_stations:
-        targets = [station.ws_id for station in state.snapshot()]
+        targets = [station.ws_id for station in state.snapshot(registered_only=True)]
         if choice == "3":
-            targets = [station.ws_id for station in state.snapshot() if station.status is StationStatus.AVAILABLE]
+            targets = [station.ws_id for station in state.snapshot(registered_only=True) if station.status is StationStatus.AVAILABLE]
             if not targets:
                 logger.warning("No eligible AVAILABLE stations to start")
                 return True

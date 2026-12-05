@@ -215,9 +215,9 @@ class StateManager:
                 return view.status
         return None
 
-    def snapshot(self) -> list[StationView]:
+    def snapshot(self, registered_only: bool = False) -> list[StationView]:
         with self._lock:
-            stations = self._db.list_stations()
+            stations = self._db.list_stations(registered_only=registered_only)
             faults = self._db.open_faults()
             live = self._db.live_irrigations()
             connected = set(self._connections)
