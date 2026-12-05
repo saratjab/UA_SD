@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+import json
+import os
+from unittest import mock
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from common.kafka_contract import encode, envelope
+from WM_Central.admin_api import CentralAdminServer
+from WM_Central.config import parse_args
+from WM_Central.kafka_service import CentralKafkaService
+from WM_Central.state_manager import StateManager
+from WM_Central.tests.helpers import DatabaseTestCase, connect_station
+from WM_Central.tests.test_admin_api import FakePublisher
+
+ADMIN_TOKEN = "admin-token-for-api-tests"
+READ_TOKEN = "read-token-for-api-tests"
+SECRET_FIELDS = {"verifier", "salt", "credential", "source_ip", "last_seen_ip", "ip", "hash"}
+
+
+class Connection:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class ApiCentralTests(DatabaseTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.state = StateManager(self.db)
+        self.conn1 = Connection()
+        connect_station(self.state, "WS_001", "North", self.conn1)
+        connect_station(self.state, "WS_002", "South", Connection())
+        self.db.issue_station_key("WS_001")
+        self.publisher = FakePublisher()
+        self.service = CentralKafkaService(self.db, self.state, self.publisher)
+        self.server = CentralAdminServer("127.0.0.1", 0, ADMIN_TOKEN, self.state, self.service, read_token=READ_TOKEN)
+        self.server.start()
+        self.addCleanup(self.server.stop)
+        self.base_url = f"http://127.0.0.1:{self.server.port}"
+
+    def call(self, method: str, path: str, body: dict | None = None, *, token: str | None = READ_TOKEN,
+             headers: dict | None = None) -> tuple[int, dict]:
+        sent = {"Accept": "application/json", **(headers or {})}
+        if token is not None:
+            sent["Authorization"] = f"Bearer {token}"
+        data = None
+        if body is not None:
+            sent["Content-Type"] = "application/json"
+            data = json.dumps(body).encode()
+        request = Request(self.base_url + path, data=data, headers=sent, method=method)
+        try:
+            with urlopen(request, timeout=3) as response:
+                return response.status, json.loads(response.read())
+        except HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    def audit_actions(self, action: str) -> list[dict]:
+        return self.db.audit.query(action=action)
+
+    def assert_no_secrets(self, value) -> None:
+        if isinstance(value, dict):
+            leaked = SECRET_FIELDS & set(value)
+            self.assertFalse(leaked, f"secret field(s) in API response: {leaked}")
+            for key, item in value.items():
+                if key == "key":
+                    self.assertIsInstance(item, dict)
+                    self.assertLessEqual(set(item), {"state", "key_version", "issued_at", "revoked_at"})
+                self.assert_no_secrets(item)
+        elif isinstance(value, list):
+            for item in value:
+                self.assert_no_secrets(item)
+
+
+    def test_health_needs_no_token(self) -> None:
+        status, body = self.call("GET", "/api/v1/health", token=None)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "ok")
+
+    def test_missing_or_wrong_token_is_rejected_and_audited(self) -> None:
+        self.assertEqual(self.call("GET", "/api/v1/stations", token=None)[0], 401)
+        self.assertEqual(self.call("GET", "/api/v1/stations", token="nope")[0], 401)
+        entries = self.audit_actions("API_UNAUTHORIZED")
+        self.assertEqual(len(entries), 2)
+        self.assertEqual({e["details"]["reason"] for e in entries}, {"missing token", "wrong token"})
+        self.assertEqual(entries[0]["category"], "API")
+        self.assertEqual(entries[0]["source_ip"], "127.0.0.1")
+
+    def test_read_token_reads_but_cannot_write(self) -> None:
+        for path in ("/api/v1/summary", "/api/v1/stations", "/api/v1/operators", "/api/v1/irrigations",
+                     "/api/v1/events"):
+            self.assertEqual(self.call("GET", path)[0], 200, path)
+        status, _ = self.call("PUT", "/api/v1/stations/WS_001/activation", {"state": "BLOCKED"})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.call("DELETE", "/api/v1/stations/WS_001/key")[0], 403)
+        self.assertEqual(self.db.get_station("WS_001").admin_state.value, "ACTIVE")
+        self.assertEqual(self.db.station_key_info("WS_001")["state"], "ACTIVE")
+        self.assertEqual(len(self.audit_actions("API_UNAUTHORIZED")), 2)
+
+    def test_read_token_does_not_open_the_admin_api(self) -> None:
+        self.assertEqual(self.call("GET", "/v1/stations")[0], 401)
+
+    def test_admin_token_reads_too(self) -> None:
+        self.assertEqual(self.call("GET", "/api/v1/stations", token=ADMIN_TOKEN)[0], 200)
+
+    def test_without_read_token_configured_only_admin_reads(self) -> None:
+        server = CentralAdminServer("127.0.0.1", 0, ADMIN_TOKEN, self.state, self.service)
+        server.start()
+        self.addCleanup(server.stop)
+        self.base_url = f"http://127.0.0.1:{server.port}"
+        self.assertEqual(self.call("GET", "/api/v1/stations", token="")[0], 401)
+        self.assertEqual(self.call("GET", "/api/v1/stations", token=ADMIN_TOKEN)[0], 200)
+
+    def test_https_required_behind_proxy(self) -> None:
+        server = CentralAdminServer("127.0.0.1", 0, ADMIN_TOKEN, self.state, self.service,
+                                    read_token=READ_TOKEN, require_forwarded_https=True)
+        server.start()
+        self.addCleanup(server.stop)
+        self.base_url = f"http://127.0.0.1:{server.port}"
+        self.assertEqual(self.call("GET", "/api/v1/stations")[0], 403)
+        self.assertEqual(self.call("GET", "/api/v1/stations", headers={"X-Forwarded-Proto": "https"})[0], 200)
+
+
+    def test_stations_show_registration_activation_and_key_state_without_secrets(self) -> None:
+        status, body = self.call("GET", "/api/v1/stations")
+        self.assertEqual(status, 200)
+        rows = {row["station_id"]: row for row in body["stations"]}
+        self.assertEqual(set(rows), {"WS_001", "WS_002"})
+        ws1 = rows["WS_001"]
+        self.assertTrue(ws1["registration"]["registered"])
+        self.assertIsNotNone(ws1["registration"]["registered_at"])
+        self.assertEqual(ws1["activation"], "ACTIVE")
+        self.assertTrue(ws1["connected"])
+        self.assertEqual(ws1["status"], "AVAILABLE")
+        self.assertEqual(ws1["key"]["state"], "ACTIVE")
+        self.assertEqual(ws1["key"]["key_version"], 1)
+        self.assertEqual(rows["WS_002"]["key"]["state"], "NONE")
+        self.assert_no_secrets(body)
+
+    def test_single_station_and_unknown_station(self) -> None:
+        status, body = self.call("GET", "/api/v1/stations/WS_002")
+        self.assertEqual((status, body["location"]), (200, "South"))
+        self.assertEqual(self.call("GET", "/api/v1/stations/WS_404")[0], 404)
+        self.assertEqual(self.call("GET", "/api/v1/stations/bad%20id")[0], 404)
+        self.assertEqual(self.call("GET", "/api/v1/nothing")[0], 404)
+
+    def test_operators_show_last_seen_but_not_ip(self) -> None:
+        request = envelope("AVAILABLE_STATIONS_REQUEST", {}, operator_id="OP_001", request_id="r-1")
+        request["source_ip"] = "10.1.2.3"
+        self.service.handle_activation_bytes(encode(request))
+        self.assertEqual(self.db.get_operator("OP_001").last_seen_ip, "10.1.2.3")
+        status, body = self.call("GET", "/api/v1/operators")
+        self.assertEqual(status, 200)
+        rows = {row["operator_id"]: row for row in body["operators"]}
+        self.assertIsNotNone(rows["OP_001"]["last_seen_at"])
+        self.assertIsNone(rows["OP_002"]["last_seen_at"])
+        self.assertEqual(rows["OP_001"]["kind"], "field")
+        self.assertEqual(rows["CENTRAL"]["kind"], "system")
+        self.assert_no_secrets(body)
+        self.assertNotIn("10.1.2.3", json.dumps(body))
+
+    def test_operator_live_irrigation_and_last_request(self) -> None:
+        request = envelope("ACTIVATION_REQUEST", {"duration_seconds": 30}, ws_id="WS_001", operator_id="OP_002",
+                           request_id="req-api-1")
+        self.service.handle_activation_bytes(encode(request))
+        _, body = self.call("GET", "/api/v1/operators")
+        op2 = {row["operator_id"]: row for row in body["operators"]}["OP_002"]
+        self.assertEqual(op2["live_irrigations"], ["WS_001"])
+        self.assertEqual(op2["last_request"]["request_id"], "req-api-1")
+        _, irrigations = self.call("GET", "/api/v1/irrigations?scope=live")
+        self.assertEqual([row["request_id"] for row in irrigations["live"]], ["req-api-1"])
+
+    def test_unknown_operator_is_not_created(self) -> None:
+        request = envelope("AVAILABLE_STATIONS_REQUEST", {}, operator_id="OP_GHOST", request_id="r-2")
+        self.service.handle_activation_bytes(encode(request))
+        self.assertIsNone(self.db.get_operator("OP_GHOST"))
+
+    def test_events_show_problems_without_ips(self) -> None:
+        self.call("GET", "/api/v1/stations", token="wrong") 
+        self.state.audit("STATION", "WS_FAULT_RESOLVED", "INFO", ws_id="WS_001")
+        status, body = self.call("GET", "/api/v1/events")
+        self.assertEqual(status, 200)
+        actions = [entry["action"] for entry in body["entries"]]
+        self.assertIn("API_UNAUTHORIZED", actions)
+        self.assertNotIn("WS_FAULT_RESOLVED", actions)
+        self.assert_no_secrets(body)
+        _, everything = self.call("GET", "/api/v1/events?all=1")
+        self.assertIn("WS_FAULT_RESOLVED", [entry["action"] for entry in everything["entries"]])
+        newest = everything["entries"][0]["audit_id"]
+        _, after = self.call("GET", f"/api/v1/events?all=1&after={newest}")
+        self.assertEqual(after["entries"], [])
+        self.assertEqual(self.call("GET", "/api/v1/events?limit=x")[0], 400)
+
+    def test_summary(self) -> None:
+        status, body = self.call("GET", "/api/v1/summary")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["overview"]["stations"], 2)
+        self.assertEqual(body["operators"], {"field": 2, "active": 2})
+
+
+    def test_admin_blocks_and_activates_with_put(self) -> None:
+        status, body = self.call("PUT", "/api/v1/stations/WS_002/activation", {"state": "BLOCKED"}, token=ADMIN_TOKEN)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.db.get_station("WS_002").admin_state.value, "BLOCKED")
+        sent = [m for _, m, _ in self.publisher.records] + [m for _, _, _, m in self.db.pending_outgoing()]
+        self.assertIn("BLOCK_WS", [m["event_type"] for m in sent])
+        status, _ = self.call("PUT", "/api/v1/stations/WS_002/activation", {"state": "ACTIVE"}, token=ADMIN_TOKEN)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.db.get_station("WS_002").admin_state.value, "ACTIVE")
+        commands = self.audit_actions("API_COMMAND")
+        self.assertEqual([e["details"]["command"] for e in reversed(commands)], ["block", "activate"])
+        self.assertTrue(all(e["outcome"] == "SUCCESS" and e["source_ip"] == "127.0.0.1" for e in commands))
+
+    def test_put_validation(self) -> None:
+        self.assertEqual(self.call("PUT", "/api/v1/stations/WS_001/activation", {"state": "MAYBE"},
+                                   token=ADMIN_TOKEN)[0], 400)
+        self.assertEqual(self.call("PUT", "/api/v1/stations/WS_404/activation", {"state": "BLOCKED"},
+                                   token=ADMIN_TOKEN)[0], 404)
+        self.assertEqual(self.call("PUT", "/api/v1/stations/all/activation", {"state": "BLOCKED"},
+                                   token=ADMIN_TOKEN)[0], 400)
+        self.assertEqual(self.call("PUT", "/api/v1/stations/WS_001/activation", {"state": "BLOCKED"},
+                                   token=ADMIN_TOKEN, headers={"Idempotency-Key": "nope"})[0], 400)
+        self.assertEqual(self.call("PUT", "/api/v1/stations/WS_001", {"state": "BLOCKED"}, token=ADMIN_TOKEN)[0], 404)
+        self.assertEqual(self.call("POST", "/api/v1/stations", {}, token=ADMIN_TOKEN)[0], 405)
+
+    def test_delete_key_restores_keys_and_takes_station_offline(self) -> None:
+        status, body = self.call("DELETE", "/api/v1/stations/WS_001/key", token=ADMIN_TOKEN)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["results"][0]["revoked_key_version"], 1)
+        self.assertTrue(self.conn1.closed)
+        _, station = self.call("GET", "/api/v1/stations/WS_001")
+        self.assertEqual((station["status"], station["key"]["state"]), ("DISCONNECTED", "REVOKED"))
+        self.assertEqual(self.call("DELETE", "/api/v1/stations/WS_001/key", token=ADMIN_TOKEN)[0], 409)
+        outcomes = [e["outcome"] for e in reversed(self.audit_actions("API_COMMAND"))]
+        self.assertEqual(outcomes, ["SUCCESS", "FAILURE"])
+
+
+class ApiCentralConfigTests(DatabaseTestCase):
+    def test_read_token_from_env(self) -> None:
+        env = {"CENTRAL_ADMIN_TOKEN": "a", "API_READ_TOKEN": "r", "KAFKA_HOST": "k", "WM_REQUIRE_TLS": "false"}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(parse_args(["--admin-port", "8080"]).api_read_token, "r")
+
+    def test_read_token_must_differ_from_admin_token(self) -> None:
+        env = {"CENTRAL_ADMIN_TOKEN": "same", "API_READ_TOKEN": "same", "KAFKA_HOST": "k", "WM_REQUIRE_TLS": "false"}
+        with mock.patch.dict(os.environ, env), mock.patch("sys.stderr"):
+            with self.assertRaises(SystemExit):
+                parse_args(["--admin-port", "8080"])

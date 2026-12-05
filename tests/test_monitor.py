@@ -19,6 +19,7 @@ class FakeCentralClient:
         self.connect_calls = 0
         self.register_calls = 0
         self.dropped = False
+        self.require_connection_to_resolve = False
 
     def connect(self) -> None:
         self.connect_calls += 1
@@ -48,6 +49,8 @@ class FakeCentralClient:
         return True
 
     def report_fault_resolved(self, timestamp: str) -> bool:
+        if self.require_connection_to_resolve and not self.connected:
+            raise RuntimeError("Central client is not connected")
         self.resolutions.append(timestamp)
         return True
 
@@ -127,6 +130,20 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(len(self.central.resolutions), 1)
             self.assertFalse(self.monitor._fault_active)
             self.assertFalse(self.monitor._fault_sync_needed)
+        finally:
+            monitor_sock.close()
+            engine_sock.close()
+
+    def test_health_ok_before_central_connection_keeps_sync_pending(self) -> None:
+        self.central.require_connection_to_resolve = True
+        self.central.unreachable = True
+        monitor_sock, engine_sock = socket.socketpair()
+        try:
+            response = self._answer_one_health_check_in_thread(engine_sock, "HEALTH_OK")
+            self.monitor.perform_health_check(monitor_sock, 1)
+            response["thread"].join(timeout=2)
+            self.assertTrue(self.monitor._fault_sync_needed)
+            self.assertEqual(self.central.resolutions, [])
         finally:
             monitor_sock.close()
             engine_sock.close()

@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 
 from common import protocol
 from common.event_panel import feed
+from common.message_crypto import SingleStationKeyring
+from common.security import b64d
 
 from .config import EngineConfig
 from .flow_meter import FlowMeter
@@ -42,6 +44,7 @@ class WateringStationEngine:
         self._central_down_monotonic: float | None = None
         self.central_outages: list[dict[str, object]] = []
         self._outage_lock = threading.Lock()
+        self.keyring = SingleStationKeyring(lambda: self.config.ws_id)
         self.monitor_socket: socket.socket | None = None
         self._monitor_ready = threading.Event()
         self._stop_event = threading.Event()
@@ -57,7 +60,6 @@ class WateringStationEngine:
         return self._monitor_ready.is_set()
 
     def wait_until_monitor_ready(self, timeout: float | None = None) -> bool:
-        """Block until a Monitor accepted this Engine (and assigned its WS ID)."""
         deadline = None if timeout is None else time.monotonic() + timeout
         while not self._stop_event.is_set():
             remaining = 0.2 if deadline is None else min(0.2, deadline - time.monotonic())
@@ -79,8 +81,6 @@ class WateringStationEngine:
     def close(self) -> None:
         self._stop_event.set()
         self._monitor_ready.clear()
-        # The Engine process is going away: report it as an Engine fault, not a
-        # manual stop, so Central and the FO see why the watering ended.
         self.irrigation.emergency_stop(reason="engine_error")
         if self.monitor_socket is not None:
             self.monitor_socket.close()
@@ -172,6 +172,7 @@ class WateringStationEngine:
             return protocol.nack_message("invalid_sequence")
 
         LOGGER.info("HEALTH_CHECK received")
+        self._apply_station_key(message)
         session = message.get("central_session")
         down_since = message.get("central_down_since")
         self._apply_central_link(message.get("central_connected", True) is not False,
@@ -185,6 +186,7 @@ class WateringStationEngine:
                 "sequence": sequence,
                 "status": "KO",
                 "reason": "simulated_failure",
+                "key_version": self.keyring.version,
             }
 
         LOGGER.info("HEALTH_OK sent")
@@ -193,15 +195,30 @@ class WateringStationEngine:
             "ws_id": self.config.ws_id,
             "sequence": sequence,
             "status": "OK",
+            "key_version": self.keyring.version,
         }
+
+    def _apply_station_key(self, message: dict[str, object]) -> None:
+        key, version = message.get("key"), message.get("key_version")
+        if isinstance(key, str) and isinstance(version, int) and not isinstance(version, bool):
+            try:
+                self.keyring.set(version, b64d(key))
+            except ValueError as exc:
+                LOGGER.error("Invalid encryption key from the Monitor: %s", exc)
+                return
+            LOGGER.info("Encryption key v%d received from the Monitor; Kafka messages with WM_Central "
+                        "are now sealed with AES-256-GCM", version)
+            feed().record("IN", "WM_WS_M", "STATION_KEY", ws_id=self.config.ws_id,
+                          detail=f"AES-256-GCM key v{version} for the Kafka channel with WM_Central")
+        elif message.get("key_revoked") is True and self.keyring.version is not None:
+            LOGGER.warning("Encryption key v%s revoked by WM_Central; messages to Central wait until "
+                           "the Monitor authenticates again", self.keyring.version)
+            feed().record("IN", "WM_WS_M", "STATION_KEY_REVOKED", ws_id=self.config.ws_id,
+                          detail=f"key v{self.keyring.version} dropped; events wait for a new key")
+            self.keyring.clear()
 
     def _apply_central_link(self, connected: bool, *, session: int | None = None,
                             down_since: str | None = None) -> None:
-        """Track the Central link as reported by the Monitor and log every change.
-
-        The log keeps a trace of each outage (lost, back, how long), so after
-        Central is restored the station still shows that Central was down.
-        """
         previous_session = self.central_session
         if session is not None:
             self.central_session = session
@@ -209,7 +226,6 @@ class WateringStationEngine:
             if not self.central_reachable:
                 self._finish_outage()
             elif previous_session is not None and session is not None and session != previous_session:
-                # Central came back before a health check could report it down.
                 LOGGER.warning("WM_WS_M re-registered with WM_Central (session %s -> %s): "
                                "WM_Central was restarted or the link dropped", previous_session, session)
                 feed().record("IN", "WM_WS_M", "CENTRAL_SESSION_RESTORED", ws_id=self.config.ws_id,

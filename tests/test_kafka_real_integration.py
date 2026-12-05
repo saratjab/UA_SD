@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from common.kafka_contract import ACTIVATION_REQUESTS, WS_COMMANDS, WS_EVENTS, envelope
 from common.kafka_transport import KafkaPublisher, KafkaWorker, kafka_security_config
+from WM_Central.tests.helpers import connect_station
 from WM_Central.database import Database
 from WM_Central.kafka_service import CentralKafkaService
 from WM_Central.models import IrrigationStatus
@@ -29,7 +30,7 @@ class RealKafkaLifecycleTests(unittest.TestCase):
             ws_id, operator_id = f"WS_REAL_{suffix[:8]}", f"OP_REAL_{suffix[:8]}"
             request_id = f"real-{suffix}"
             db = Database(f"{temp}/central.db"); db.initialize(); db.add_operator(operator_id)
-            state = StateManager(db); state.register(ws_id, "test", object())
+            state = StateManager(db); connect_station(state, ws_id, "test", object())
             central_publisher, engine_publisher = KafkaPublisher(bootstrap), KafkaPublisher(bootstrap)
             central = CentralKafkaService(db, state, central_publisher)
             monitor_server = EngineServer("127.0.0.1", 0, ws_id, hello_timeout=2)

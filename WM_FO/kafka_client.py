@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from common.kafka_contract import (ACTIVATION_REQUESTS, CENTRAL_HEARTBEAT, IRRIGATION_STATUS_REQUEST,
                                    OPERATOR_EVENTS, MessageValidationError, decode, envelope)
+from common.message_crypto import UndecryptableMessage, is_sealed, must_seal, parse_outer
 from common.event_panel import describe, feed
 from common.kafka_transport import KafkaPublisher, KafkaWorker
 
@@ -23,15 +24,13 @@ INTERRUPTED_END_REASONS = {"ENGINE_FAULT", "MONITOR_DISCONNECTED", "LEAK_DETECTE
                            "CENTRAL_RESTART", "LEAK", "DISCONNECTED", "BLOCKED"}
 STOPPED_END_REASONS = {"MANUAL_STOP", "CENTRAL_STOP", "MANUAL"}
 UNRESOLVED_STATUSES = {"SUBMITTED", "AUTHORIZED", "WATERING", "NO_RESULT"}
-# WM_Central publishes a heartbeat every 2 s; three missed ones mean it is down.
 CENTRAL_HEARTBEAT_TIMEOUT_SECONDS = 6.0
 MAX_OUTAGE_HISTORY = 10
 UNABLE_TO_CONNECT = "Unable to connect to WM_Central"
 
 
 class CentralUnavailable(RuntimeError):
-    """WM_Central is not answering, so no new irrigation may be requested."""
-
+    pass
 
 def _age_seconds(timestamp: Any) -> float | None:
     try:
@@ -55,8 +54,10 @@ class FieldOperator:
         *,
         consumer_group_id: str | None = None,
         station_id: str | None = None,
+        source_ip: str | None = None,
     ) -> None:
         self.operator_id = operator_id
+        self.source_ip = source_ip
         self.publisher = publisher
         self._consumer_group_id = consumer_group_id or f"wm-field-operator-{operator_id}-v1"
         self.station_id = station_id
@@ -69,7 +70,6 @@ class FieldOperator:
         self._tracked: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self.central_link: dict[str, Any] = {"ok": None, "checked_at": None, "error": None,
                                              "down_since": None, "outages": []}
-        # WM_Central liveness, from its Kafka heartbeat.
         self.heartbeat_timeout = CENTRAL_HEARTBEAT_TIMEOUT_SECONDS
         self._created_monotonic = time.monotonic()
         self._central_up: bool | None = None
@@ -84,11 +84,9 @@ class FieldOperator:
                            auto_offset_reset="latest",
                            group_instance_id=f"{self._consumer_group_id}-instance")
 
-    # ---- WM_Central liveness -------------------------------------------------
 
     @property
     def central_available(self) -> bool:
-        """False only once WM_Central is known to be down (unknown counts as up)."""
         with self._lock:
             return self._central_up is not False
 
@@ -104,7 +102,6 @@ class FieldOperator:
         return thread
 
     def check_central_liveness(self, now: float | None = None) -> bool:
-        """Mark WM_Central down when its heartbeat stopped. Returns current state."""
         now = time.monotonic() if now is None else now
         with self._lock:
             reference = self._central_last_beat if self._central_last_beat is not None else self._created_monotonic
@@ -129,7 +126,7 @@ class FieldOperator:
     def _on_central_heartbeat(self, message: dict[str, Any]) -> None:
         age = _age_seconds(message.get("timestamp"))
         if age is None or age > self.heartbeat_timeout:
-            return  # an old heartbeat from the backlog proves nothing about now
+            return 
         started_at = (message.get("payload") or {}).get("central_started_at")
         now = time.monotonic()
         with self._lock:
@@ -162,14 +159,14 @@ class FieldOperator:
         self.resync_unresolved_requests()
 
     def resync_unresolved_requests(self) -> list[str]:
-        """Ask WM_Central about every request whose final result is still missing."""
         with self._lock:
             pending = [(item["request_id"], item["ws_id"]) for item in self._tracked.values()
                        if item["status"] in UNRESOLVED_STATUSES]
         asked = []
         for request_id, ws_id in pending:
             message = envelope(IRRIGATION_STATUS_REQUEST, {"target_request_id": request_id},
-                               ws_id=ws_id, operator_id=self.operator_id, request_id=str(uuid4()))
+                               ws_id=ws_id, operator_id=self.operator_id, request_id=str(uuid4()),
+                               source_ip=self.source_ip)
             try:
                 self.publisher.publish(ACTIVATION_REQUESTS, message, key=ws_id)
             except Exception as exc:
@@ -183,7 +180,6 @@ class FieldOperator:
     def request_irrigation(self, ws_id: str, duration_seconds: int | None = None,
                            target_volume_liters: float | None = None,
                            origin: dict[str, Any] | None = None) -> str:
-        """Send one activation request. ``origin`` tags requests read from a file."""
         if duration_seconds is not None and target_volume_liters is not None:
             raise ValueError("choose duration_seconds or target_volume_liters, not both")
         if duration_seconds is not None and (isinstance(duration_seconds, bool) or not isinstance(duration_seconds, int) or duration_seconds <= 0):
@@ -199,7 +195,8 @@ class FieldOperator:
         payload = ({"duration_seconds": duration_seconds} if duration_seconds is not None else
                    {"target_volume_liters": float(target_volume_liters)} if target_volume_liters is not None else {})
         message = envelope("ACTIVATION_REQUEST", payload,
-                           ws_id=ws_id, operator_id=self.operator_id, request_id=request_id)
+                           ws_id=ws_id, operator_id=self.operator_id, request_id=request_id,
+                           source_ip=self.source_ip)
         try:
             self.publisher.publish(ACTIVATION_REQUESTS, message, key=ws_id)
         except Exception:
@@ -217,13 +214,12 @@ class FieldOperator:
         return request_id
 
     def request_available_stations(self, timeout: float = 10.0) -> list[dict[str, str]]:
-        """Request a fresh station snapshot from Central and wait for its reply."""
         request_id = str(uuid4())
         completed = threading.Event()
         with self._lock:
             self._station_discoveries[request_id] = (completed, None)
         message = envelope("AVAILABLE_STATIONS_REQUEST", {},
-                           operator_id=self.operator_id, request_id=request_id)
+                           operator_id=self.operator_id, request_id=request_id, source_ip=self.source_ip)
         try:
             self.publisher.publish(ACTIVATION_REQUESTS, message, key=self.operator_id)
             feed().record("OUT", "WM_Central", "AVAILABLE_STATIONS_REQUEST", request_id=request_id)
@@ -252,7 +248,6 @@ class FieldOperator:
                 self._station_discoveries.pop(request_id, None)
 
     def wait_for_decision(self, request_id: str, timeout: float) -> bool:
-        """Wait until Central has answered the request at all (not its outcome)."""
         with self._lock:
             decided = self._decisions.get(request_id)
             completed = self._pending.get(request_id)
@@ -279,9 +274,11 @@ class FieldOperator:
 
     def handle_bytes(self, raw: bytes) -> bool:
         try:
-            message = decode(raw)
+            message = self._open(raw)
         except MessageValidationError as exc:
             LOGGER.warning("Discarding malformed operator event: %s", exc)
+            return True
+        if message is None:
             return True
         event_type = message["event_type"]
         if event_type == CENTRAL_HEARTBEAT:
@@ -309,8 +306,6 @@ class FieldOperator:
             is_terminal = isinstance(request_id, str) and event_type in TERMINAL_EVENTS
             if is_terminal and request_id in self._shown_terminal_request_ids:
                 return True
-            # Terminal results and resync answers are shown even when nobody
-            # is waiting any more (the watcher gave up while Central was down).
             recoverable = is_terminal or bool((message.get("payload") or {}).get("resync"))
             if waiter is None and not recoverable:
                 return True
@@ -337,10 +332,28 @@ class FieldOperator:
         return True
 
 
+    def _open(self, raw: bytes) -> dict[str, Any] | None:
+        outer = parse_outer(raw)
+        if not is_sealed(outer):
+            cipher = getattr(self.publisher, "cipher", None)
+            message = decode(outer)
+            if cipher is not None and cipher.require and must_seal(OPERATOR_EVENTS, message):
+                LOGGER.warning("SECURITY: rejected plaintext reply addressed to the station menu")
+                return None
+            return message
+        cipher = getattr(self.publisher, "cipher", None)
+        if cipher is None or self.station_id is None or outer.get("ws_id") != self.station_id:
+            return None
+        try:
+            return cipher.open_bytes(OPERATOR_EVENTS, outer)
+        except UndecryptableMessage as exc:
+            LOGGER.warning("SECURITY: rejected reply for the station menu: %s", exc)
+            return None
+
     def _central_seen(self, ok: bool, error: str | None = None) -> None:
         with self._lock:
             if ok and self._central_up is False:
-                return  # the heartbeat decides when WM_Central is back
+                return 
             self.central_link = {**self.central_link, "ok": ok, "checked_at": _now(), "error": error}
 
     def _track_submitted(self, request_id: str, ws_id: str, duration_seconds: int | None,
@@ -421,19 +434,16 @@ class FieldOperator:
                 item["status"], item["reason"], item["finished_at"] = "REJECTED", payload.get("reason"), now
 
     def mark_no_result(self, request_id: str) -> None:
-        """The watcher gave up waiting: keep the request visible as unresolved."""
         with self._lock:
             item = self._tracked.get(request_id)
             if item is not None and item["status"] in {"SUBMITTED", "AUTHORIZED", "WATERING"}:
                 item["status"], item["updated_at"] = "NO_RESULT", _now()
 
     def tracked_request(self, request_id: str) -> dict[str, Any] | None:
-        """One tracked request (a copy), or None once it has been evicted."""
         with self._lock:
             item = self._tracked.get(request_id)
             return {**item, "history": list(item["history"])} if item is not None else None
 
     def requests_snapshot(self) -> list[dict[str, Any]]:
-        """Tracked requests, newest first, as plain dicts."""
         with self._lock:
             return [{**item, "history": list(item["history"])} for item in reversed(self._tracked.values())]

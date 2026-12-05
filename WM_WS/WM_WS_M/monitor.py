@@ -7,10 +7,13 @@ import socket
 import threading
 import time
 
+from typing import Any
+
 from common import protocol
 from common.event_panel import feed
 from .central_client import CentralClient
 from .config import MonitorConfig
+from .registry_client import CredentialStore, RegistryClient, RegistryError
 from .ws_e_server import EngineServer
 
 
@@ -19,6 +22,8 @@ LOGGER = logging.getLogger(__name__)
 CENTRAL_STILL_DOWN_LOG_INTERVAL = 15.0
 MAX_OUTAGE_HISTORY = 10
 UNABLE_TO_CONNECT = "Unable to connect to WM_Central"
+NOT_REGISTERED_HINT = ("WS is not registered in WM_Registry (or its credential was rejected); "
+                       "use the registration menu: 1 = register, 3 = authenticate")
 
 
 class WateringStationMonitor:
@@ -27,18 +32,26 @@ class WateringStationMonitor:
         config: MonitorConfig,
         central_client: CentralClient,
         engine_server: EngineServer,
+        *,
+        registry_client: RegistryClient | None = None,
+        credential_store: CredentialStore | None = None,
+        enrollment_token: str | None = None,
     ) -> None:
         self.config = config
         self.central_client = central_client
         self.engine_server = engine_server
+        self.registry_client = registry_client
+        self.credential_store = credential_store
+        self.enrollment_token = enrollment_token
+        self._central_lock = threading.RLock()
+        self._hinted_unregistered = False
+        self._engine_key_version: int | None = None
         self.sequence = 0
         self._fault_active = False
         self._fault_sync_needed = True
         self._last_health_connection_usable = False
         self._status_lock = threading.Lock()
         self._last_fault: tuple[str, str] | None = None
-        # Central link bookkeeping, so every outage leaves a trace in the logs
-        # and on the Monitor page even after Central is back.
         self._central_up: bool | None = None
         self._central_session = 0
         self._central_down_since: str | None = None
@@ -56,7 +69,7 @@ class WateringStationMonitor:
     def run(self) -> int:
         LOGGER.info("Starting WM_WS_M for WS ID %s", self.config.ws_id)
         try:
-            if not self._ensure_central_registration():
+            if not self._ensure_central_registration() and not self._awaiting_registration():
                 return 1
 
             self.engine_server.on_idle = self._ensure_central_registration
@@ -155,6 +168,7 @@ class WateringStationMonitor:
             "engine": snapshot["engine"],
             "central": snapshot["central"],
             "fault_active": self._fault_active,
+            "registration": self.registration_status(),
             "last_health": last,
             "health": snapshot["health"],
         }
@@ -162,9 +176,19 @@ class WateringStationMonitor:
     def perform_health_check(self, engine_socket: socket.socket, sequence: int) -> bool:
         central_connected = self._ensure_central_registration()
         self._last_health_connection_usable = False
+        station_key = getattr(self.central_client, "station_key", None)
+        send_key = station_key if station_key is not None and station_key[0] != self._engine_key_version else None
         message = protocol.health_check_message(self.config.ws_id, sequence, central_connected,
                                                 central_session=self._central_session,
-                                                central_down_since=self._central_down_since)
+                                                central_down_since=self._central_down_since,
+                                                station_key=send_key,
+                                                revoke_key=station_key is None and self._engine_key_version is not None)
+        if send_key is not None:
+            feed().record("OUT", "WM_WS_E", "STATION_KEY", ws_id=self.config.ws_id,
+                          detail=f"encryption key v{send_key[0]} handed to the Engine")
+        elif message.get("key_revoked"):
+            feed().record("OUT", "WM_WS_E", "STATION_KEY_REVOKED", ws_id=self.config.ws_id,
+                          detail="Engine told to drop its encryption key")
         try:
             protocol.send_message(engine_socket, message)
             engine_socket.settimeout(self.config.health_timeout)
@@ -189,6 +213,8 @@ class WateringStationMonitor:
             self.activate_fault("malformed_response", "Unexpected health-check sequence")
             return False
 
+        reported = response.get("key_version")
+        self._engine_key_version = reported if isinstance(reported, int) and not isinstance(reported, bool) else None
         if response_type == protocol.HEALTH_OK:
             self._last_health_connection_usable = True
             self.resolve_fault_if_needed()
@@ -220,7 +246,11 @@ class WateringStationMonitor:
             return True
 
         try:
-            resolved = self.central_client.report_fault_resolved(utc_timestamp())
+            with self._central_lock:
+                resolved = self.central_client.report_fault_resolved(utc_timestamp())
+        except RuntimeError:
+            LOGGER.debug("Fault state not synced: not connected to WM_Central yet")
+            return False
         except (OSError, protocol.ProtocolError) as exc:
             LOGGER.error(
                 "Failed to notify WM_Central that WM_WS_E recovered: %s",
@@ -237,54 +267,134 @@ class WateringStationMonitor:
 
     def report_fault(self, fault: str, details: str) -> bool:
         try:
-            return self.central_client.report_fault(fault, details, utc_timestamp())
+            with self._central_lock:
+                return self.central_client.report_fault(fault, details, utc_timestamp())
         except (OSError, protocol.ProtocolError) as exc:
             LOGGER.error("Failed to notify WM_Central about fault %s: %s", fault, exc)
             return False
 
     def _ensure_central_registration(self) -> bool:
-        """Keep one registration per live Central session and reconnect if lost.
-
-        Called every health-check interval. Each call sends a heartbeat (life
-        message) on the live session; if it fails the Monitor reconnects and
-        registers again. Every change of the link is written to the event log.
-        """
-        connected, lost_reason = self._check_central_registration()
-        self._note_central_link(connected, lost_reason)
-        self._record_central(connected)
-        return connected
+        with self._central_lock:
+            connected, lost_reason = self._check_central_registration()
+            self._note_central_link(connected, lost_reason)
+            self._record_central(connected)
+            return connected
 
     def _check_central_registration(self) -> tuple[bool, str | None]:
-        """Return (connected now, why the previous session died - if it did)."""
         lost_reason: str | None = None
         try:
             if self.central_client.heartbeat():
                 return True, None
         except RuntimeError:
-            pass  # no session yet (first start, or the last reconnect failed)
+            pass  
         except (OSError, protocol.ProtocolError) as exc:
             lost_reason = str(exc) or exc.__class__.__name__
             LOGGER.warning("%s: session lost (%s); reconnecting", UNABLE_TO_CONNECT, lost_reason)
 
         self.central_client.close()
+        if self._awaiting_registration():
+            if not self._hinted_unregistered:
+                self._hinted_unregistered = True
+                LOGGER.warning(NOT_REGISTERED_HINT)
+                feed().record("LOCAL", "WM_Registry", "REGISTRATION_REQUIRED", ws_id=self.config.ws_id,
+                              detail=NOT_REGISTERED_HINT)
+            return False, lost_reason or "not registered in WM_Registry"
         try:
             self.central_client.connect()
             if self.central_client.register():
                 self._central_session += 1
+                self._hinted_unregistered = False
                 return True, lost_reason
-            reason = "registration rejected by WM_Central"
+            reason = f"authentication rejected by WM_Central ({self.central_client.last_auth_failure})"
         except (OSError, protocol.ProtocolError, RuntimeError) as exc:
             reason = str(exc) or exc.__class__.__name__
             self.central_client.close()
         LOGGER.debug("Could not reconnect to WM_Central: %s", reason)
         return False, lost_reason or reason
 
+
+    def _awaiting_registration(self) -> bool:
+        if self.credential_store is not None and self.credential_store.credential(self.config.ws_id) is None:
+            return True
+        return bool(getattr(self.central_client, "auth_blocked", False))
+
+    def registration_status(self) -> dict[str, Any]:
+        stored = self.credential_store.load() if self.credential_store is not None else None
+        has_credential = bool(stored and stored.get("ws_id") == self.config.ws_id)
+        return {
+            "registered": has_credential,
+            "location": (stored or {}).get("location") or self.config.location,
+            "registered_at": (stored or {}).get("registered_at"),
+            "registry_url": getattr(self.registry_client, "base_url", None),
+            "credential_file": str(self.credential_store.path) if self.credential_store else None,
+            "authenticated": bool(self._central_up),
+            "key_version": (getattr(self.central_client, "station_key", None) or (None,))[0],
+            "engine_key_version": self._engine_key_version,
+            "last_auth_failure": getattr(self.central_client, "last_auth_failure", None),
+        }
+
+    def registry_register(self) -> dict[str, Any]:
+        if self.registry_client is None or self.credential_store is None:
+            return {"ok": False, "error": "WM_Registry is not configured (--registry-url)"}
+        ws_id, location = self.config.ws_id, getattr(self.central_client, "location", "") or self.config.location
+        if not location:
+            return {"ok": False, "error": "a location is required (--location)"}
+        current = self.credential_store.credential(ws_id)
+        try:
+            status, body = self.registry_client.register(
+                ws_id, location, enrollment_token=None if current else self.enrollment_token, credential=current)
+        except RegistryError as exc:
+            LOGGER.error("Registration of %s failed: %s", ws_id, exc)
+            feed().record("IN", "WM_Registry", "REGISTER_FAILED", ws_id=ws_id, detail=str(exc))
+            return {"ok": False, "error": str(exc)}
+        if status == 201 and isinstance(body.get("credential"), str):
+            self.credential_store.save({
+                "ws_id": ws_id, "location": location, "credential": body["credential"],
+                "registered_at": body.get("registered_at"), "registry_url": self.registry_client.base_url,
+            })
+            LOGGER.info("WS %s registered in WM_Registry; credential saved to %s", ws_id, self.credential_store.path)
+            feed().record("IN", "WM_Registry", "REGISTERED", ws_id=ws_id, detail=f"credential saved, location {location}")
+        else:
+            feed().record("IN", "WM_Registry", "REGISTRATION_UPDATED", ws_id=ws_id, detail=f"location {location}")
+        result = self.authenticate_now()
+        return {"ok": True, "registered": True, "location": location, "authenticated": result["authenticated"]}
+
+    def registry_unregister(self) -> dict[str, Any]:
+        if self.registry_client is None or self.credential_store is None:
+            return {"ok": False, "error": "WM_Registry is not configured (--registry-url)"}
+        ws_id = self.config.ws_id
+        credential = self.credential_store.credential(ws_id)
+        if credential is None:
+            return {"ok": False, "error": "this station is not registered"}
+        try:
+            self.registry_client.unregister(ws_id, credential)
+        except RegistryError as exc:
+            if exc.status != 404:
+                LOGGER.error("Unregistration of %s failed: %s", ws_id, exc)
+                return {"ok": False, "error": str(exc)}
+        self.credential_store.delete()
+        with self._central_lock:
+            self.central_client.close()
+            self.central_client.station_key = None
+        LOGGER.warning("WS %s unregistered from WM_Registry; it is now offline", ws_id)
+        feed().record("LOCAL", "WM_Registry", "UNREGISTERED", ws_id=ws_id, detail="credential deleted")
+        self._ensure_central_registration()
+        return {"ok": True, "registered": False}
+
+    def authenticate_now(self) -> dict[str, Any]:
+        with self._central_lock:
+            self.central_client.close()
+            self.central_client.last_auth_failure = None
+            self.central_client.renew_key = True
+            self._hinted_unregistered = False
+            connected = self._ensure_central_registration()
+        return {"ok": connected, "authenticated": connected,
+                "error": None if connected else self.central_client.last_auth_failure or "WM_Central unreachable"}
+
     def _note_central_link(self, connected: bool, lost_reason: str | None) -> None:
-        """Log transitions of the Central link: lost, still down, reconnected."""
         now_monotonic = time.monotonic()
         was_up = self._central_up
         if lost_reason is not None and self._central_down_since is None and (was_up or not connected):
-            # Up -> down (or Central unreachable from the very first attempt).
             self._central_down_since = utc_timestamp()
             self._central_down_monotonic = now_monotonic
             self._central_down_reason = lost_reason
@@ -334,7 +444,6 @@ class WateringStationMonitor:
 
 
 def _clock(timestamp: str | None) -> str:
-    """HH:MM:SS UTC part of an ISO timestamp, for one-line log details."""
     if not timestamp or "T" not in timestamp:
         return timestamp or "?"
     return timestamp.split("T", 1)[1].rstrip("Z") + " UTC"

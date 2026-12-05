@@ -14,6 +14,8 @@ from WM_FO.kafka_client import FieldOperator
 from common.kafka_contract import LOCAL_OPERATOR_ID
 from common.web_console import start_console
 from common.kafka_transport import KafkaPublisher, KafkaUnavailable
+from common.netinfo import reported_ip
+from common.message_crypto import MessageCipher, encryption_required
 
 
 def configure_logging() -> None:
@@ -111,8 +113,12 @@ def main(argv: list[str] | None = None) -> int:
         state_path = Path(config.state_path) if config.state_path else Path(
             f".wm_ws_e_{config.ws_id}.sqlite3"
         )
-        publisher = KafkaPublisher(f"{config.kafka_host}:{config.kafka_port}")
+        cipher = MessageCipher(engine.keyring) if encryption_required() else None
+        if cipher is None:
+            logging.getLogger(__name__).warning("WM_ENCRYPT_STATION_MESSAGES=false: Kafka messages with WM_Central are NOT encrypted")
+        publisher = KafkaPublisher(f"{config.kafka_host}:{config.kafka_port}", cipher=cipher)
         kafka = EngineKafkaService(engine, publisher, state_path)
+        kafka.source_ip = reported_ip(config.kafka_host, config.kafka_port)
 
         worker = kafka.worker(f"{config.kafka_host}:{config.kafka_port}")
         worker.start()
@@ -130,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
                 publisher,
                 consumer_group_id=f"wm-ws-local-{config.ws_id}-v1",
                 station_id=config.ws_id,
+                source_ip=kafka.source_ip,
             )
             local_worker = local_operator.worker(f"{config.kafka_host}:{config.kafka_port}")
             local_worker.start()

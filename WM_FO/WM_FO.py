@@ -8,6 +8,7 @@ import time
 from http import HTTPStatus
 from pathlib import Path
 
+from common.netinfo import reported_ip
 from common.kafka_transport import KafkaPublisher, KafkaUnavailable
 from common.web_console import (ApiError, ApiRequest, ConsoleServer, optional_positive_int,
                                 optional_positive_number, require_str, start_console)
@@ -49,7 +50,6 @@ def _poll_worker(worker: object, ready: threading.Event | None = None,
 
 def _stop_poll_worker(poll_thread: threading.Thread | None,
                       stop: threading.Event) -> bool:
-    """Stop and join the poller before its consumer may be closed."""
     stop.set()
     if poll_thread is None or poll_thread.ident is None:
         return True
@@ -72,12 +72,6 @@ def _submit_and_wait(operator: FieldOperator, ws_id: str, duration: int | None,
 
 
 def _file_mode(operator: FieldOperator, path: str, timeout: float) -> dict:
-    """Send each request, wait for its outcome, pause 4 s, then send the next.
-
-    The spec moves on once a request concludes "whether successfully or not",
-    so one request whose outcome never arrives must not block the whole file.
-    Unusable lines are reported with their line number and skipped.
-    """
     requests, skipped = read_request_file(path)
     if not requests:
         problems = "; ".join(f"line {s.line}: {s.error}" if s.line else s.error for s in skipped)
@@ -87,8 +81,6 @@ def _file_mode(operator: FieldOperator, path: str, timeout: float) -> dict:
 
 
 class _FileRuns:
-    """The web console's current (or last) file run; one runs at a time."""
-
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._run: FileRun | None = None
@@ -124,12 +116,6 @@ def _is_quit(value: str) -> bool:
 
 
 class _ActiveRequests:
-    """Interactive requests still waiting for their final result.
-
-    Each request gets its own watcher thread, so the menu is free to send the
-    next request (to another station) while earlier irrigations are running.
-    """
-
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._ids: set[str] = set()
@@ -235,7 +221,6 @@ def _interactive_loop(operator: FieldOperator, timeout: float, active: _ActiveRe
 
 def console_routes(operator: FieldOperator, active: _ActiveRequests, timeout: float,
                    file_runs: _FileRuns | None = None) -> dict:
-    """REST API of the FO web console. Requests are sent without waiting."""
     file_runs = file_runs if file_runs is not None else _FileRuns()
 
     def status(_request: ApiRequest) -> dict:
@@ -279,7 +264,6 @@ def console_routes(operator: FieldOperator, active: _ActiveRequests, timeout: fl
         return HTTPStatus.ACCEPTED, {"request_id": request_id, "status": "SUBMITTED"}
 
     def run_file(request: ApiRequest) -> tuple[int, dict]:
-        """Start processing an uploaded request file (JSONL), one request at a time."""
         body = request.body or {}
         unknown = set(body) - {"filename", "content"}
         if unknown:
@@ -321,7 +305,6 @@ def console_routes(operator: FieldOperator, active: _ActiveRequests, timeout: fl
 
 
 def console_snapshot(operator: FieldOperator, active: _ActiveRequests, file_runs: _FileRuns | None = None):
-    """What the FO page shows, pushed over its live stream."""
     def snapshot() -> dict:
         with operator._lock:
             link = dict(operator.central_link)
@@ -334,7 +317,6 @@ def console_snapshot(operator: FieldOperator, active: _ActiveRequests, file_runs
 
 
 def _serve_console_only() -> None:
-    """Keep the FO running for its web console when there is no terminal."""
     print("No interactive terminal: the Field Operator runs from its web console. Press Ctrl+C to stop.", flush=True)
     stop = threading.Event()
     while not stop.wait(3600):
@@ -356,7 +338,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         try:
             publisher = KafkaPublisher(bootstrap)
-            operator = FieldOperator(config.operator_id, publisher)
+            operator = FieldOperator(config.operator_id, publisher,
+                                     source_ip=reported_ip(config.kafka_host, config.kafka_port))
             worker = operator.worker(bootstrap)
             worker.start()
             if not worker.wait_until_assigned(timeout=10.0):

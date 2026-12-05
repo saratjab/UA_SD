@@ -4,7 +4,7 @@ import socket
 import threading
 import unittest
 
-from common import protocol
+from common import protocol, security
 from WM_WS.WM_WS_M.central_client import CentralClient
 
 
@@ -32,17 +32,37 @@ class CentralClientTests(unittest.TestCase):
         finally:
             client.close()
 
-    def test_register_ack(self) -> None:
-        result, received = self._run_registration({"type": "REGISTER_ACK", "ws_id": "WS_001", "status": "OK"})
+    def test_authentication_answers_the_challenge_without_sending_the_secret(self) -> None:
+        credential = security.new_credential()
+        salt = security.new_salt()
+        verifier = security.derive_verifier(credential, salt, 1000)
+        result, received = self._run_authentication(credential, salt, verifier, accept=True)
         self.assertTrue(result)
-        self.assertEqual(received["type"], "REGISTER_WS")
+        self.assertEqual([m["type"] for m in received], ["AUTH_HELLO", "AUTH_RESPONSE"])
+        self.assertEqual(self.last_client.station_key, (1, "a2V5"))
+        self.assertNotIn(credential, str(received))
+        self.assertTrue(security.verify_proof(verifier, "WS_001", "nonce-1", received[1]["proof"]))
 
-    def test_register_nack(self) -> None:
-        result, received = self._run_registration(
-            {"type": "REGISTER_NACK", "ws_id": "WS_001", "reason": "unknown_ws"}
-        )
-        self.assertFalse(result)
-        self.assertEqual(received["ws_id"], "WS_001")
+    def test_authentication_failure_is_reported_and_blocks_retries(self) -> None:
+        credential = security.new_credential()
+        salt = security.new_salt()
+        client_result, _ = self._run_authentication(credential, salt, b"x" * 32, accept=False)
+        self.assertFalse(client_result)
+
+    def test_without_credential_nothing_is_sent(self) -> None:
+        server_sock, client_sock = socket.socketpair()
+        client = CentralClient("unused", 0, "WS_001")
+        client.sock = client_sock
+        try:
+            self.assertFalse(client.register())
+            self.assertEqual(client.last_auth_failure, "no_credential")
+            self.assertTrue(client.auth_blocked)
+            server_sock.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                server_sock.recv(1)
+        finally:
+            client.close()
+            server_sock.close()
 
     def test_fault_notification(self) -> None:
         server_sock, client_sock = socket.socketpair()
@@ -66,21 +86,32 @@ class CentralClientTests(unittest.TestCase):
         self.assertEqual(received["type"], "WS_E_FAULT")
         self.assertEqual(received["fault"], "timeout")
 
-    def _run_registration(self, response: dict[str, object]) -> tuple[bool, dict[str, object]]:
+    def _run_authentication(self, credential: str, salt: bytes, verifier: bytes,
+                            accept: bool) -> tuple[bool, list[dict[str, object]]]:
         server_sock, client_sock = socket.socketpair()
-        received: dict[str, object] = {}
+        received: list[dict[str, object]] = []
 
         def server() -> None:
-            received.update(protocol.receive_message(server_sock))
-            protocol.send_message(server_sock, response)
+            received.append(protocol.receive_message(server_sock))
+            protocol.send_message(server_sock, protocol.auth_challenge_message(
+                "WS_001", "nonce-1", security.b64e(salt), 1000))
+            response = protocol.receive_message(server_sock)
+            received.append(response)
+            ok = accept and security.verify_proof(verifier, "WS_001", "nonce-1", response["proof"])
+            protocol.send_message(server_sock, protocol.auth_ok_message("WS_001", "North Garden", "a2V5", 1) if ok
+                                  else protocol.auth_fail_message("bad_proof"))
             server_sock.close()
 
         thread = threading.Thread(target=server)
         thread.start()
-        client = CentralClient("unused", 0, "WS_001", "North Garden")
+        client = CentralClient("unused", 0, "WS_001", "North Garden", credential_provider=lambda: credential)
         client.sock = client_sock
+        self.last_client = client
         try:
             result = client.register()
+            if not accept:
+                self.assertEqual(client.last_auth_failure, "bad_proof")
+                self.assertTrue(client.auth_blocked)
         finally:
             client.close()
             thread.join()

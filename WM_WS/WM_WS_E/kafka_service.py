@@ -13,6 +13,7 @@ from uuid import NAMESPACE_URL, uuid5
 from common.kafka_contract import WS_COMMANDS, WS_EVENTS, MessageValidationError, decode, envelope
 from common.event_panel import describe, feed
 from common.kafka_transport import KafkaPublisher, KafkaWorker
+from common.message_crypto import NoStationKey, UndecryptableMessage, is_sealed, parse_outer
 from .irrigation import IrrigationRequest, IrrigationResult, IrrigationTelemetry
 
 LOGGER = logging.getLogger(__name__)
@@ -21,12 +22,14 @@ COMMAND_TTL_SECONDS = 60.0
 
 
 def _command_age_seconds(message: dict[str, Any]) -> float:
-    """Age of a command from its envelope timestamp (validated ISO-8601 by decode)."""
     sent = datetime.fromisoformat(message["timestamp"].replace("Z", "+00:00"))
     if sent.tzinfo is None:
         sent = sent.replace(tzinfo=timezone.utc)
     return (datetime.now(timezone.utc) - sent).total_seconds()
 
+
+class _KeyNotYetAvailable(Exception):
+    pass
 
 class EngineKafkaService:
     def __init__(self, engine: Any, publisher: KafkaPublisher, state_path: str | Path = ":memory:") -> None:
@@ -37,6 +40,8 @@ class EngineKafkaService:
         self._sequence = 0
         self._end_reason = "MANUAL_STOP"
         self._pending_local_stops: set[str] = set()
+        self._waiting_for_key = False
+        self.source_ip: str | None = None
         self.last_completed: dict[str, Any] | None = None
         self._lock = threading.RLock()
         self._retry_stop = threading.Event()
@@ -73,9 +78,33 @@ class EngineKafkaService:
 
     def handle_bytes(self, raw: bytes) -> bool:
         try:
-            self.handle_command(decode(raw)); return True
+            message = self._open(raw)
+            if message is None:
+                return True
+            self.handle_command(message); return True
+        except _KeyNotYetAvailable:
+            return False  
         except MessageValidationError as exc:
             LOGGER.warning("Discarding malformed command: %s", exc); return True
+
+    def _open(self, raw: bytes) -> dict[str, Any] | None:
+        cipher = getattr(self.publisher, "cipher", None)
+        if cipher is None:
+            return decode(raw)
+        outer = parse_outer(raw)
+        if is_sealed(outer) and outer.get("ws_id") != self.engine.config.ws_id:
+            return None 
+        try:
+            return cipher.open_bytes(WS_COMMANDS, outer)
+        except UndecryptableMessage as exc:
+            have = self.engine.keyring.version
+            if exc.reason == "unknown_key" and (have is None or (exc.key_version or 0) > have):
+                LOGGER.info("Command sealed with key v%s but this Engine has %s; waiting for the Monitor's key",
+                            exc.key_version, f"v{have}" if have else "no key")
+                raise _KeyNotYetAvailable() from exc
+            LOGGER.warning("SECURITY: rejected command: %s", exc)
+            feed().record("IN", "WM_Central", "MESSAGE_REJECTED", ws_id=exc.ws_id, detail=exc.reason)
+            return None
 
     def handle_command(self, message: dict[str, Any]) -> None:
         LOGGER.info(
@@ -153,14 +182,11 @@ class EngineKafkaService:
         else: raise MessageValidationError("unsupported command")
 
     def _reject_start(self, request_id: str, operator_id: str, reason: str) -> None:
-        """Report a refused START once and remember it, so a redelivered copy
-        can never start an irrigation that Central has already denied."""
         with self._lock:
             self._store.execute("INSERT OR IGNORE INTO engine_requests VALUES (?, 'REJECTED')", (request_id,))
             self._publish("COMMAND_REJECTED", request_id, operator_id, {"reason": reason})
 
     def stop_local_irrigation(self, request_id: str) -> bool:
-        """Stop this request, or remember its stop until Central authorizes it."""
         with self._lock:
             if not request_id:
                 return False
@@ -177,7 +203,6 @@ class EngineKafkaService:
             return self._request_id
 
     def active_request(self) -> dict[str, Any] | None:
-        """The request this Engine is executing, as Central authorized it."""
         with self._lock:
             if not self._request_id:
                 return None
@@ -259,7 +284,8 @@ class EngineKafkaService:
         )
 
     def _event(self, event_type: str, request_id: str, operator_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        message = envelope(event_type, payload, ws_id=self.engine.config.ws_id, request_id=request_id, operator_id=operator_id)
+        message = envelope(event_type, payload, ws_id=self.engine.config.ws_id, request_id=request_id,
+                           operator_id=operator_id, source_ip=self.source_ip)
         suffix = payload.get("sequence", "final")
         message["message_id"] = str(uuid5(NAMESPACE_URL, f"wm-engine:{self.engine.config.ws_id}:{request_id}:{event_type}:{suffix}"))
         return message
@@ -270,9 +296,15 @@ class EngineKafkaService:
             for message_id, raw in rows:
                 try:
                     self.publisher.publish(WS_EVENTS, json.loads(raw))
+                except NoStationKey:
+                    if not self._waiting_for_key:
+                        self._waiting_for_key = True
+                        LOGGER.warning("No encryption key yet: %d event(s) for WM_Central wait in the outbox", len(rows))
+                    break
                 except Exception:
                     LOGGER.exception("Engine final event remains pending message_id=%s", message_id)
                     break
+                self._waiting_for_key = False
                 message = json.loads(raw)
                 self._record_out(message)
                 if message.get("event_type") == "IRRIGATION_COMPLETED":
