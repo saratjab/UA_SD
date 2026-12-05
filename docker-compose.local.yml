@@ -15,8 +15,17 @@ x-app-defaults: &app-defaults
     KAFKA_SASL_PASSWORD: "${KAFKA_SASL_PASSWORD:-}"
     KAFKA_SSL_CA_LOCATION: "${KAFKA_SSL_CA_LOCATION:-/run/secrets/kafka/ca.pem}"
     KAFKA_SSL_CA_PEM: "${KAFKA_SSL_CA_PEM:-}"
+    WM_REPORTED_IP: "${WM_REPORTED_IP:-}"
   networks:
     - watermanagement
+
+x-wm-pki: &wm-pki
+  type: bind
+  source: "${WM_PKI_DIR:-./secrets/pki}"
+  target: /run/secrets/wm-pki
+  read_only: true
+  bind:
+    create_host_path: false
 
 services:
   kafka:
@@ -100,12 +109,22 @@ services:
       CENTRAL_ADMIN_HOST: "${CENTRAL_ADMIN_HOST:-0.0.0.0}"
       CENTRAL_ADMIN_PORT: "${CENTRAL_ADMIN_PORT:-0}"
       CENTRAL_ADMIN_TOKEN: "${CENTRAL_ADMIN_TOKEN:-}"
+      API_READ_TOKEN: "${API_READ_TOKEN:-}"
       CENTRAL_ADMIN_REQUIRE_HTTPS: "${CENTRAL_ADMIN_REQUIRE_HTTPS:-false}"
+      WM_REQUIRE_TLS: "${WM_REQUIRE_TLS:-true}"
+      AUDIT_LOG_PATH: "${AUDIT_LOG_PATH:-/data/audit.jsonl}"
+      CENTRAL_TLS_CERT_LOCATION: /run/secrets/wm-pki/server.crt
+      CENTRAL_TLS_KEY_LOCATION: /run/secrets/wm-pki/server.key
+      WM_CA_LOCATION: /run/secrets/wm-pki/ca.crt
+      REGISTRY_PORT: "${REGISTRY_PORT:-8443}"
+      REGISTRY_ENROLLMENT_TOKEN: "${REGISTRY_ENROLLMENT_TOKEN:?Set REGISTRY_ENROLLMENT_TOKEN (any long random string)}"
     ports:
       - "${CENTRAL_PUBLISHED_PORT:-5000}:${CENTRAL_SOCKET_PORT:-5000}"
       - "127.0.0.1:${CENTRAL_ADMIN_PUBLISHED_PORT:-8001}:${CENTRAL_ADMIN_PORT:-8001}"
+      - "${REGISTRY_PUBLISHED_PORT:-8443}:${REGISTRY_PORT:-8443}"
     volumes:
       - central-data:/data
+      - *wm-pki
     stdin_open: true
     tty: true
     depends_on:
@@ -116,7 +135,7 @@ services:
         - CMD
         - python
         - -c
-        - "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ['CENTRAL_SOCKET_PORT'])), timeout=2); s.close()"
+        - "import os,ssl,urllib.request; urllib.request.urlopen('https://localhost:%s/v1/health' % os.environ['REGISTRY_PORT'], timeout=2, context=ssl.create_default_context(cafile=os.environ['WM_CA_LOCATION']))"
       interval: 5s
       timeout: 3s
       retries: 20
@@ -146,6 +165,17 @@ services:
       - 0.0.0.0
       - --panel-port
       - "7100"
+      - --registry-url
+      - "${REGISTRY_URL:-https://central:8443}"
+      - --credential-file
+      - "/wm-state/${WS1_ID:-WS_001}.cred.json"
+    environment:
+      WM_REQUIRE_TLS: "${WM_REQUIRE_TLS:-true}"
+      WM_CA_LOCATION: /run/secrets/wm-pki/ca.crt
+      REGISTRY_ENROLLMENT_TOKEN: "${REGISTRY_ENROLLMENT_TOKEN:?Set REGISTRY_ENROLLMENT_TOKEN}"
+    volumes:
+      - *wm-pki
+      - ws1-monitor-state:/wm-state
     ports:
       - "127.0.0.1:${WS1_MONITOR_PANEL_PORT:-7101}:7100"
     depends_on:
@@ -208,6 +238,17 @@ services:
       - 0.0.0.0
       - --panel-port
       - "7100"
+      - --registry-url
+      - "${REGISTRY_URL:-https://central:8443}"
+      - --credential-file
+      - "/wm-state/${WS2_ID:-WS_002}.cred.json"
+    environment:
+      WM_REQUIRE_TLS: "${WM_REQUIRE_TLS:-true}"
+      WM_CA_LOCATION: /run/secrets/wm-pki/ca.crt
+      REGISTRY_ENROLLMENT_TOKEN: "${REGISTRY_ENROLLMENT_TOKEN:?Set REGISTRY_ENROLLMENT_TOKEN}"
+    volumes:
+      - *wm-pki
+      - ws2-monitor-state:/wm-state
     ports:
       - "127.0.0.1:${WS2_MONITOR_PANEL_PORT:-7103}:7100"
     depends_on:
@@ -263,9 +304,31 @@ services:
       - "7100"
     ports:
       - "127.0.0.1:${FO_PANEL_PORT:-7201}:7100"
+  front:
+    profiles: [front]
+    image: watermanagement-front:local
+    build:
+      context: ./WM_Front
+    container_name: wm-front
+    init: true
+    restart: unless-stopped
+    environment:
+      PORT: "8088"
+      API_CENTRAL_URL: "http://central:${CENTRAL_ADMIN_PORT:-8001}"
+      API_READ_TOKEN: "${API_READ_TOKEN:?Set API_READ_TOKEN (any long random string, different from CENTRAL_ADMIN_TOKEN)}"
+    ports:
+      - "${FRONT_PUBLISHED_PORT:-8088}:8088"
+    networks:
+      - watermanagement
+    depends_on:
+      central:
+        condition: service_started
+
 volumes:
   central-data:
   kafka-data:
+  ws1-monitor-state:
+  ws2-monitor-state:
   ws1-engine-state:
   ws2-engine-state:
 
