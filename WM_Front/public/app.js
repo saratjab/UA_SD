@@ -50,6 +50,7 @@
     ENGINE_BLOCKED: 'the Engine is blocked',
     ENGINE_FAILED: 'the Engine reported a failure',
     MONITOR_UNAVAILABLE: 'the Monitor is unavailable',
+    WEATHER_ALERT: 'a WM_W weather alert (frost or rain) holds the station',
     DURATION: 'time limit reached',
     TARGET_VOLUME: 'target volume reached',
     MANUAL: 'stopped manually',
@@ -432,7 +433,8 @@
     }
     box.replaceChildren(...stations.map((s) => el('a', { class: `mini s-${s.status}`, href: '#stations' },
       el('span', { class: 'dot' }), el('strong', { class: 'mono' }, s.station_id),
-      el('span', { class: 'faint small' }, dash(s.location)), statusChip(s.status))));
+      el('span', { class: 'faint small' }, dash(s.location)), statusChip(s.status),
+      s.weather?.held ? chip(`weather: ${s.weather.reason || 'alert'}`, 'warn') : null)));
   }
 
   function stationCard(s) {
@@ -443,6 +445,9 @@
       ['Location', dash(s.location)],
       ['Connection', s.connected ? 'Connected' : 'Disconnected'],
       ['Activation', s.activation === 'BLOCKED' ? 'Blocked by admin' : 'Active'],
+      ['Weather', s.weather?.held
+        ? `WM_W alert at ${s.weather.location}: ${s.weather.reason} (since ${when(s.weather.raised_at)})${s.status === 'WATERING' ? ' · out of service once this irrigation ends' : ''}`
+        : 'OK (no WM_W alert)'],
       ['Encryption key', key.state === 'NONE' || !key.state ? 'none yet' : `AES v${key.key_version} · ${key.state === 'ACTIVE' ? 'active' : 'revoked'}`],
       ['Registered', reg.registered_at ? clock(reg.registered_at) : '–'],
     ];
@@ -451,7 +456,8 @@
         el('span', { class: 'dot' }),
         el('h3', { class: 'mono' }, s.station_id),
         el('div', { class: 'grow' }),
-        statusChip(s.status)),
+        statusChip(s.status),
+        s.weather?.held ? chip('weather hold', 'warn') : null),
       el('dl', { class: 'facts' }, facts.flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, v)])),
       irrigation ? el('div', { class: 'irrigation-now' },
         el('div', {}, el('strong', {}, 'Irrigation in progress'), ` · by ${requester(irrigation.operator_id)} · ${mode(irrigation)}`),
@@ -557,12 +563,34 @@
         el('p', { class: 'faint small' }, 'Weather readings and WM_W alerts appear here once the weather office reports to API_Central.'));
       return;
     }
+    if (!changed('weather', result.body)) return;
     const alerts = result.body?.alerts || [];
     const readings = result.body?.readings || [];
-    box.replaceChildren(
-      el('p', {}, alerts.length ? chip(`${alerts.length} active alert(s)`, 'bad') : chip('no active alerts', 'ok')),
-      ...alerts.map((a) => el('p', { class: 'bad-text' }, `${a.location}: ${a.reason || 'alert'} (${when(a.raised_at)})`)),
-      ...readings.map((r) => el('p', {}, `${r.location}: ${num(r.temperature_c)} °C ${r.conditions || ''}`)));
+    const held = result.body?.held_stations || [];
+    const intro = el('p', {}, alerts.length ? chip(`${alerts.length} active alert(s)`, 'bad') : chip('no active alerts', 'ok'),
+      ' ', held.length ? chip(`${held.length} station(s) held: ${held.join(', ')}`, 'warn') : null);
+    const alertTable = alerts.length ? el('div', { class: 'table-wrap' }, el('table', {},
+      el('thead', {}, el('tr', {}, ...['Location', 'Reason', 'Temp °C', 'Conditions', 'Raised', 'Stations held'].map((h) => el('th', {}, h)))),
+      el('tbody', {}, ...alerts.map((a) => el('tr', {},
+        el('td', { class: 'mono' }, a.location),
+        el('td', { class: 'bad-text' }, a.reason || 'alert'),
+        el('td', {}, num(a.temperature_c)),
+        el('td', {}, dash(a.conditions)),
+        el('td', { title: a.raised_at }, when(a.raised_at)),
+        el('td', { class: 'mono' }, a.stations?.length ? a.stations.join(', ') : 'no station there')))))) : null;
+    const readingTable = el('div', { class: 'table-wrap' }, el('table', {},
+      el('thead', {}, el('tr', {}, ...['City', 'Temp °C', 'Conditions', 'Weather', 'Updated'].map((h) => el('th', {}, h)))),
+      el('tbody', {}, ...(readings.length ? readings.map((r) => el('tr', {},
+        el('td', { class: 'mono' }, r.location),
+        el('td', {}, num(r.temperature_c)),
+        el('td', {}, dash(r.conditions)),
+        el('td', {}, r.bad ? chip(`alert: ${r.reason || 'bad weather'}`, 'bad') : chip('OK', 'ok')),
+        el('td', { title: r.updated_at }, when(r.updated_at))))
+        : [el('tr', {}, el('td', { colspan: '5', class: 'empty' }, 'No reading yet: WM_W sends one per city every 4 s.'))]))));
+    box.replaceChildren(intro,
+      alerts.length ? el('h4', {}, 'Active WM_W alerts') : null, alertTable,
+      el('h4', {}, 'Latest readings (OpenWeather, via WM_W)'), readingTable,
+      el('p', { class: 'faint small' }, 'A station in an alert location finishes any irrigation in progress normally, then stays out of service until WM_W cancels the alert.'));
   }
 
   function route() {
