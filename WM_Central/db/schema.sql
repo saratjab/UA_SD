@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS irrigations (
                          CHECK (deny_reason IN ('WS_DISCONNECTED', 'WS_LEAK',
                                                 'WS_OUT_OF_SERVICE', 'WS_BUSY',
                                                 'OPERATOR_INACTIVE', 'ENGINE_BLOCKED',
-                                                'ENGINE_FAILED', 'MONITOR_UNAVAILABLE')),
+                                                'ENGINE_FAILED', 'MONITOR_UNAVAILABLE',
+                                                'WEATHER_ALERT')),
     requested_duration_s INTEGER CHECK (requested_duration_s IS NULL OR requested_duration_s > 0),
     requested_volume_l   REAL CHECK (requested_volume_l IS NULL OR requested_volume_l > 0),
     requested_at         TEXT NOT NULL,
@@ -109,3 +110,13 @@ CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+
+CREATE TABLE IF NOT EXISTS weather_alerts (
+    location_key  TEXT PRIMARY KEY,
+    location      TEXT NOT NULL,
+    reason        TEXT NOT NULL,
+    temperature_c REAL,
+    conditions    TEXT,
+    raised_at     TEXT NOT NULL,
+    raised_by_ip  TEXT
+);
