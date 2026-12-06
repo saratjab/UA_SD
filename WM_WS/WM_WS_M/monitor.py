@@ -53,6 +53,7 @@ class WateringStationMonitor:
         self._last_health_connection_usable = False
         self._status_lock = threading.Lock()
         self._last_fault: tuple[str, str] | None = None
+        self._unreported_fault: tuple[str, str] | None = None
         self._central_up: bool | None = None
         self._central_session = 0
         self._central_down_since: str | None = None
@@ -269,17 +270,38 @@ class WateringStationMonitor:
     def report_fault(self, fault: str, details: str) -> bool:
         try:
             with self._central_lock:
-                return self.central_client.report_fault(fault, details, utc_timestamp())
+                reported = self.central_client.report_fault(fault, details, utc_timestamp())
+        except RuntimeError:
+            LOGGER.error("%s: fault %s (%s) will be reported when WM_Central is reachable",
+                         UNABLE_TO_CONNECT, fault, details)
+            self._unreported_fault = (fault, details)
+            return False
         except (OSError, protocol.ProtocolError) as exc:
             LOGGER.error("Failed to notify WM_Central about fault %s: %s", fault, exc)
+            self._unreported_fault = (fault, details)
             return False
+        if reported:
+            self._unreported_fault = None
+        return reported
 
     def _ensure_central_registration(self) -> bool:
         with self._central_lock:
             connected, lost_reason = self._check_central_registration()
             self._note_central_link(connected, lost_reason)
             self._record_central(connected)
-            return connected
+        if connected:
+            self._report_pending_fault()
+        return connected
+
+    def _report_pending_fault(self) -> None:
+        pending = self._unreported_fault
+        if pending is None or self._fault_active:
+            return
+        if self._status["engine"].get("connected") and self._last_fault is None:
+            self._unreported_fault = None  
+            return
+        if self.report_fault(*pending):
+            self._fault_active = True
 
     def _check_central_registration(self) -> tuple[bool, str | None]:
         lost_reason: str | None = None

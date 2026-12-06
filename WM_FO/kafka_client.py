@@ -32,6 +32,10 @@ UNABLE_TO_CONNECT = "Unable to connect to WM_Central"
 class CentralUnavailable(RuntimeError):
     pass
 
+
+class _KeyNotYetAvailable(Exception):
+    pass
+
 def _age_seconds(timestamp: Any) -> float | None:
     try:
         sent = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
@@ -275,6 +279,8 @@ class FieldOperator:
     def handle_bytes(self, raw: bytes) -> bool:
         try:
             message = self._open(raw)
+        except _KeyNotYetAvailable:
+            return False 
         except MessageValidationError as exc:
             LOGGER.warning("Discarding malformed operator event: %s", exc)
             return True
@@ -317,7 +323,6 @@ class FieldOperator:
                       detail=describe(message["payload"]))
         self._track_event(message)
         self._central_seen(True)
-        show_event(message)
         if waiter is not None:
             with self._lock:
                 decided = self._decisions.get(request_id)
@@ -329,6 +334,10 @@ class FieldOperator:
                 if waiter is not None:
                     self._results[request_id] = message
                     waiter.set()
+        try:
+            show_event(message)
+        except Exception:
+            LOGGER.exception("Could not display %s for request %s", event_type, request_id)
         return True
 
 
@@ -347,6 +356,11 @@ class FieldOperator:
         try:
             return cipher.open_bytes(OPERATOR_EVENTS, outer)
         except UndecryptableMessage as exc:
+            have = getattr(getattr(cipher, "keyring", None), "version", None)
+            if exc.reason == "unknown_key" and (have is None or (exc.key_version or 0) > have):
+                LOGGER.info("Reply for the station menu sealed with key v%s but this station has %s; "
+                            "waiting for the Monitor's key", exc.key_version, f"v{have}" if have else "no key")
+                raise _KeyNotYetAvailable() from exc
             LOGGER.warning("SECURITY: rejected reply for the station menu: %s", exc)
             return None
 
