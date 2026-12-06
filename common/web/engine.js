@@ -21,6 +21,7 @@
     else if (!s.central.reachable) banners.push(banner("bad", "Unable to connect to WM_Central", "WM_WS_M lost its connection to WM_Central" + (s.central.down_since ? " at " + WM.time(s.central.down_since) : "") + ": an irrigation in progress runs to its end, and new starts are refused until the Monitor reports Central is back."));
     if (s.failed) banners.push(banner("warn", "Simulated failure active", "The Engine answers KO to health checks. Central shows this station as faulted until you clear the failure."));
     if (s.blocked) banners.push(banner("warn", "Blocked by Central", "Central blocked this station. It will not water until Central activates it."));
+    if (s.weather_hold) banners.push(banner("warn", "Out of service — weather alert (WM_W)", "WM_W reported bad weather here (" + s.weather_hold + "). An irrigation in progress ends normally; new starts are refused until the alert is cancelled."));
     replace($("#banners"), banners);
     WM.outages($("#outages"), s.central.outages, monitorUp && !s.central.reachable ? s.central.down_since : null);
 
@@ -61,7 +62,7 @@
 
     const local = s.local_menu;
     $("#btn-start").hidden = !local.enabled;
-    $("#btn-start").disabled = !local.enabled || !!irr || !!local.pending_request || watering || !centralUp || s.failed || s.blocked;
+    $("#btn-start").disabled = !local.enabled || !!irr || !!local.pending_request || watering || !centralUp || s.failed || s.blocked || !!s.weather_hold;
     $("#btn-stop").disabled = !watering && !irr && !local.pending_request;
     $("#btn-fail").disabled = s.failed;
     $("#btn-clear").disabled = !s.failed;

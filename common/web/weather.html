@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>WM_W weather office</title>
+<link rel="stylesheet" href="static/console.css">
+<script type="application/json" id="config">__CONFIG__</script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark" id="brand-mark"></div>
+    <div>
+      <h1>Weather office (WM_W)</h1>
+      <div class="sub" id="sub">OpenWeather → API_Central</div>
+    </div>
+  </div>
+  <div class="grow"></div>
+  <span id="central-chip" class="chip">API_Central: checking</span>
+  <span id="live" class="live">Connecting</span>
+</header>
+
+<div class="page">
+  <div class="stack" id="banners"></div>
+  <div class="stats" id="stats"></div>
+
+  <section class="section">
+    <div class="section-head">
+      <h2>Watched cities</h2><span class="count" id="city-count">0</span>
+      <div class="grow"></div>
+      <span class="muted" id="updated" style="font-size:12px"></span>
+    </div>
+    <form class="row" id="add-form" style="margin:10px 0;gap:8px">
+      <input type="text" id="add-city" placeholder="City, e.g. Alicante or Oslo,NO" maxlength="64" aria-label="City to add" required>
+      <button class="btn primary" type="submit">Add city</button>
+    </form>
+    <div class="error-text" id="form-error"></div>
+    <div class="table-wrap">
+      <table class="feed">
+        <thead><tr><th>City</th><th>Temp °C</th><th>Conditions</th><th>Weather</th><th>Alert in Central</th><th>Checked</th><th></th></tr></thead>
+        <tbody id="city-rows"></tbody>
+      </table>
+      <div id="city-empty" class="empty" style="border:0;border-radius:0">No city yet. Add one here, from the menu, or in the cities file.</div>
+    </div>
+    <p class="muted" style="font-size:12.5px" id="file-note"></p>
+  </section>
+
+  <section class="section">
+    <details class="collapsible" open>
+      <summary class="section-head"><span class="chev">&#9656;</span><h2>Live events</h2><span class="muted" style="font-size:12px">OpenWeather checks and what WM_W sent to API_Central</span></summary>
+      <div class="row" style="margin:10px 0"><input type="search" id="event-filter" placeholder="Filter events" aria-label="Filter events"></div>
+      <div class="table-wrap feed-wrap">
+        <table class="feed">
+          <thead><tr><th>Time</th><th>Dir</th><th>Peer</th><th>Event</th><th>Station</th><th>Request</th><th>Detail</th></tr></thead>
+          <tbody id="event-rows"></tbody>
+        </table>
+        <div id="event-empty" class="empty" style="border:0;border-radius:0">Waiting for events…</div>
+      </div>
+    </details>
+  </section>
+</div>
+
+<script src="static/console.js"></script>
+<script src="static/weather.js"></script>
+</body>
+</html>
