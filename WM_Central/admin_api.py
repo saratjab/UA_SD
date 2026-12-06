@@ -68,6 +68,7 @@ class CentralAdminServer:
         *,
         require_forwarded_https: bool = False,
         read_token: str | None = None,
+        weather_token: str | None = None,
     ) -> None:
         if not token:
             raise ValueError("CENTRAL_ADMIN_TOKEN is required to enable Central admin HTTP")
@@ -76,6 +77,7 @@ class CentralAdminServer:
         self.host, self.port = host, port
         self._token = token
         self._read_token = read_token or None
+        self._weather_token = weather_token or None
         self._state, self._service = state, service
         self._require_forwarded_https = require_forwarded_https
         self._stopping = threading.Event()

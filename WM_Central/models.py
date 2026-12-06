@@ -33,6 +33,7 @@ class DenyReason(str, Enum):
     ENGINE_BLOCKED = "ENGINE_BLOCKED"
     ENGINE_FAILED = "ENGINE_FAILED"
     MONITOR_UNAVAILABLE = "MONITOR_UNAVAILABLE"
+    WEATHER_ALERT = "WEATHER_ALERT"
 
 
 class EndReason(str, Enum):
@@ -131,3 +132,14 @@ class StationView:
     fault: str | None
     flow_rate_lpm: float | None = None
     accumulated_volume_liters: float | None = None
+    weather_hold: bool = False
+
+
+@dataclass(frozen=True)
+class WeatherAlert:
+    location_key: str
+    location: str
+    reason: str
+    temperature_c: float | None
+    conditions: str | None
+    raised_at: str

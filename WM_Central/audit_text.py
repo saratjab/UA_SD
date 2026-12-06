@@ -16,6 +16,8 @@ def _who(e: dict[str, Any]) -> str:
     if actor_type == "ADMIN":
         return {"central-menu": "Admin (Central menu)", "admin-panel": "Admin (admin API)"}.get(actor_id or "", "Admin")
     if actor_type == "API_CLIENT":
+        if actor_id == "wm-weather":
+            return "WM_W (weather office)"
         return "Admin (Front)" if actor_id == "api-admin" else "API client"
     if actor_type == "FO":
         return f"Operator {actor_id}" if actor_id else "An operator"
@@ -43,6 +45,21 @@ _END_REASONS = {
     "STATION_BLOCKED": "station blocked", "BLOCKED": "station blocked",
     "MONITOR_DISCONNECTED": "station disconnected", "DISCONNECTED": "station disconnected",
 }
+
+
+def _stations(d: dict[str, Any]) -> str:
+    stations = d.get("stations") or []
+    return ", ".join(stations) if stations else "no station there yet"
+
+
+def _weather_raised(e: dict[str, Any], d: dict[str, Any]) -> str:
+    temp = f", {d['temperature_c']:.1f} °C" if isinstance(d.get("temperature_c"), (int, float)) else ""
+    return (f"{_who(e)} raised a weather alert for {d.get('location', '?')} ({d.get('reason', 'bad weather')}{temp}): "
+            f"out of service after any irrigation ends: {_stations(d)}")
+
+
+def _weather_cancelled(e: dict[str, Any], d: dict[str, Any]) -> str:
+    return f"{_who(e)} cancelled the weather alert for {d.get('location', '?')}: back in service: {_stations(d)}"
 
 
 def _command(e: dict[str, Any], d: dict[str, Any]) -> str:
@@ -107,6 +124,8 @@ _TEXT: dict[str, Callable[[dict[str, Any], dict[str, Any]], str]] = {
     "ADMIN_COMMAND": _command,
     "API_COMMAND": _command,
     "ADMIN_UNAUTHORIZED": lambda e, d: f"Refused an admin request to {d.get('path', '?')}: {d.get('reason', 'unauthorised')}",
+    "WEATHER_ALERT_RAISED": _weather_raised,
+    "WEATHER_ALERT_CANCELLED": _weather_cancelled,
     "API_UNAUTHORIZED": lambda e, d: f"Refused an API request to {d.get('path', '?')}: {d.get('reason', 'unauthorised')}",
 }
 

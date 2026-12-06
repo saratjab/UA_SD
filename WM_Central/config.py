@@ -33,6 +33,7 @@ class CentralConfig:
     registry_enrollment_token: str | None = None
     registry_behind_https_proxy: bool = False
     api_read_token: str | None = None
+    weather_api_token: str | None = None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -117,6 +118,9 @@ def parse_args(argv: list[str] | None = None) -> CentralConfig:
     api_read_token = os.environ.get("API_READ_TOKEN") or None
     if api_read_token and api_read_token == admin_token:
         parser.error("API_READ_TOKEN must differ from CENTRAL_ADMIN_TOKEN (read-only vs admin scope)")
+    weather_api_token = os.environ.get("WEATHER_API_TOKEN") or None
+    if weather_api_token and weather_api_token in {admin_token, api_read_token}:
+        parser.error("WEATHER_API_TOKEN must differ from CENTRAL_ADMIN_TOKEN and API_READ_TOKEN (least privilege)")
     try:
         tls = tls_settings_from_env()
         behind_proxy = parse_bool(os.environ.get("REGISTRY_BEHIND_HTTPS_PROXY"), "REGISTRY_BEHIND_HTTPS_PROXY", False)
@@ -141,4 +145,5 @@ def parse_args(argv: list[str] | None = None) -> CentralConfig:
         registry_enrollment_token=enrollment_token,
         registry_behind_https_proxy=behind_proxy,
         api_read_token=api_read_token,
+        weather_api_token=weather_api_token,
     )

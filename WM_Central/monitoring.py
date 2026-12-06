@@ -30,6 +30,8 @@ def format_station_table(views: list[StationView]) -> str:
     lines = [f"  {'WS ID':<12}{'LOCATION':<24}{'STATUS':<17}{'FLOW L/M':>10}{'VOLUME L':>12}  {'OPERATOR':<12} FAULT"]
     for view in views:
         caption = "Out of Service" if view.status is StationStatus.OUT_OF_SERVICE else view.status.value
+        if view.status is StationStatus.OUT_OF_SERVICE and view.weather_hold and view.admin_state.value == "ACTIVE":
+            caption = "Out (weather)"
         if view.status is StationStatus.WATERING:
             caption = "● " + caption
         lines.append(

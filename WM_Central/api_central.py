@@ -11,9 +11,9 @@ from uuid import UUID, uuid4
 from common.security import valid_ws_id
 
 from . import admin_api
-from .audit import API, OUTCOMES, Actor
+from .audit import API, OUTCOMES, WEATHER, Actor
 from .audit_text import describe
-from .database import CENTRAL_OPERATOR_ID
+from .database import CENTRAL_OPERATOR_ID, location_key
 from .models import StationStatus
 from common.kafka_contract import LOCAL_OPERATOR_ID
 
@@ -26,9 +26,12 @@ TEXT_SEARCH_SCAN = 5000
 PROBLEM_OUTCOMES = ("FAILURE", "ALERT")
 SYSTEM_OPERATORS = {CENTRAL_OPERATOR_ID, LOCAL_OPERATOR_ID}
 OPERATOR_ONLINE_SECONDS = 300
-CATEGORIES = ("AUTH", "REGISTRY", "KEYS", "SECURITY", "STATION", "IRRIGATION", "ADMIN", "API", "SYSTEM")
+CATEGORIES = ("AUTH", "REGISTRY", "KEYS", "SECURITY", "STATION", "IRRIGATION", "ADMIN", "API", "WEATHER", "SYSTEM")
 
-READ, ADMIN = "read", "admin"
+READ, ADMIN, WEATHER_SCOPE = "read", "admin", "weather"
+LOCATION_MAX = 64
+REASON_MAX = 120
+CONDITIONS_MAX = 64
 
 
 def handle(owner: Any, handler: Any, method: str) -> None:
@@ -47,19 +50,22 @@ def handle(owner: Any, handler: Any, method: str) -> None:
         return
 
     segments = [unquote(piece) for piece in path[len(PREFIX) + 1:].split("/")]
-    needed = READ if method == "GET" else ADMIN
     scope = _scope(owner, handler)
     if scope is None:
         _audit_denied(owner, handler, method, path, "missing token" if not _bearer(handler) else "wrong token")
         handler._reply(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
         return
-    if needed == ADMIN and scope != ADMIN:
-        _audit_denied(owner, handler, method, path, f"{scope} token cannot {method}")
-        handler._reply(HTTPStatus.FORBIDDEN, {"error": "forbidden", "detail": "this token is read-only"})
+    denied = _forbidden(scope, method, segments)
+    if denied:
+        _audit_denied(owner, handler, method, path, f"{scope} token cannot {method} {'/'.join(segments)}",
+                      scope=scope)
+        handler._reply(HTTPStatus.FORBIDDEN, {"error": "forbidden", "detail": denied})
         return
 
     try:
-        if method == "GET":
+        if segments and segments[0] == "weather":
+            _weather(owner, handler, method, segments, scope)
+        elif method == "GET":
             _get(owner, handler, segments, query, scope)
         elif method in {"POST", "PUT", "DELETE"}:
             _write(owner, handler, method, segments)
@@ -88,16 +94,36 @@ def _scope(owner: Any, handler: Any) -> str | None:
         return ADMIN
     if _matches(supplied, getattr(owner, "_read_token", None)):
         return READ
+    if _matches(supplied, getattr(owner, "_weather_token", None)):
+        return WEATHER_SCOPE
+    return None
+
+
+def _is_weather_write(method: str, segments: list[str]) -> bool:
+    return (len(segments) == 3 and segments[0] == "weather"
+            and ((segments[1] == "alerts" and method in {"PUT", "DELETE"})
+                 or (segments[1] == "readings" and method in {"PUT", "DELETE"})))
+
+
+def _forbidden(scope: str, method: str, segments: list[str]) -> str | None:
+    if scope == ADMIN:
+        return None
+    if scope == WEATHER_SCOPE:
+        if (method == "GET" and segments == ["weather"]) or _is_weather_write(method, segments):
+            return None
+        return "the weather token may only report weather alerts and readings"
+    if method != "GET":
+        return "this token is read-only"
     return None
 
 
 def _actor(handler: Any, scope: str | None) -> Actor:
-    who = {ADMIN: "api-admin", READ: "api-reader"}.get(scope or "", None)
+    who = {ADMIN: "api-admin", READ: "api-reader", WEATHER_SCOPE: "wm-weather"}.get(scope or "", None)
     return Actor("API_CLIENT", who, handler._client_ip())
 
 
-def _audit_denied(owner: Any, handler: Any, method: str, path: str, reason: str) -> None:
-    owner._state.audit(API, "API_UNAUTHORIZED", "FAILURE", actor=_actor(handler, None),
+def _audit_denied(owner: Any, handler: Any, method: str, path: str, reason: str, scope: str | None = None) -> None:
+    owner._state.audit(API, "API_UNAUTHORIZED", "FAILURE", actor=_actor(handler, scope),
                        method=method, path=path, reason=reason)
 
 
@@ -134,8 +160,10 @@ def _get(owner: Any, handler: Any, segments: list[str], query: dict[str, str], s
 
 def station_rows(owner: Any) -> list[dict[str, Any]]:
     db = owner._service.db
+    alerts = db.weather_alerts()
     rows = []
     for row in admin_api._station_rows(owner):
+        alert = alerts.get(location_key(row["location"]))
         credential = db.get_credential(row["station_id"])
         rows.append({
             "station_id": row["station_id"],
@@ -153,6 +181,12 @@ def station_rows(owner: Any) -> list[dict[str, Any]]:
             "flow_rate_lpm": row["flow_rate_lpm"],
             "total_volume_liters": row["total_volume_liters"],
             "irrigation": row["irrigation"],
+            "weather": {
+                "held": alert is not None,
+                "location": alert.location if alert else None,
+                "reason": alert.reason if alert else None,
+                "raised_at": alert.raised_at if alert else None,
+            },
         })
     return rows
 
@@ -304,6 +338,123 @@ def _write(owner: Any, handler: Any, method: str, segments: list[str]) -> None:
                                  if r.get("accepted") or r.get("status") == "AUTHORIZED"] if all_stations else None,
                        error=response.get("error") or (reasons[0] if reasons else None))
     handler._reply(status, response)
+
+
+def _weather(owner: Any, handler: Any, method: str, segments: list[str], scope: str) -> None:
+    if method == "GET" and segments == ["weather"]:
+        handler._reply(HTTPStatus.OK, weather_view(owner))
+        return
+    if not _is_weather_write(method, segments):
+        handler._reply(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+        return
+    location = _location(segments[2])
+    actor = _actor(handler, scope)
+    state, db = owner._state, owner._service.db
+    if segments[1] == "readings":
+        if method == "DELETE":
+            state.forget_weather_reading(location)
+            handler._reply(HTTPStatus.OK, {"status": "forgotten", "location": location})
+            return
+        body = _body(handler, required={"bad"}, allowed={"temperature_c", "conditions", "bad", "reason"})
+        if not isinstance(body["bad"], bool):
+            raise ValueError("bad must be true or false")
+        state.set_weather_reading(location, {
+            "temperature_c": _optional_number(body, "temperature_c"),
+            "conditions": _optional_text(body, "conditions", CONDITIONS_MAX),
+            "bad": body["bad"],
+            "reason": _optional_text(body, "reason", REASON_MAX),
+            "updated_at": _now(),
+        })
+        handler._reply(HTTPStatus.OK, {"status": "ok", "location": location})
+        return
+
+    if method == "PUT":
+        body = _body(handler, required={"reason"}, allowed={"reason", "temperature_c", "conditions"})
+        reason = _optional_text(body, "reason", REASON_MAX)
+        if not reason:
+            raise ValueError("reason is required")
+        temperature = _optional_number(body, "temperature_c")
+        conditions = _optional_text(body, "conditions", CONDITIONS_MAX)
+        changed = db.raise_weather_alert(location, reason, temperature, conditions, handler._client_ip())
+        stations = state.stations_at(location)
+        if changed:
+            LOGGER.warning("WM_W weather alert for %s: %s -> stations %s out of service after any irrigation ends",
+                           location, reason, stations or "none")
+            state.audit(WEATHER, "WEATHER_ALERT_RAISED", "ALERT", actor=actor, location=location, reason=reason,
+                        temperature_c=temperature, conditions=conditions, stations=stations)
+        _sync_holds(owner)
+        handler._reply(HTTPStatus.OK, {"status": "raised" if changed else "unchanged",
+                                       "location": location, "stations": stations})
+        return
+
+    cancelled = db.cancel_weather_alert(location)
+    if cancelled is None:
+        handler._reply(HTTPStatus.NOT_FOUND, {"error": "no active alert for this location"})
+        return
+    stations = state.stations_at(location)
+    LOGGER.info("WM_W weather alert for %s cancelled -> stations %s back in service", location, stations or "none")
+    state.audit(WEATHER, "WEATHER_ALERT_CANCELLED", "INFO", actor=actor, location=cancelled.location,
+                reason=cancelled.reason, raised_at=cancelled.raised_at, stations=stations)
+    _sync_holds(owner)
+    handler._reply(HTTPStatus.OK, {"status": "cancelled", "location": cancelled.location, "stations": stations})
+
+
+def weather_view(owner: Any) -> dict[str, Any]:
+    state = owner._state
+    views = state.snapshot(registered_only=True)
+    alerts = []
+    for alert in owner._service.db.weather_alerts().values():
+        alerts.append({"location": alert.location, "reason": alert.reason, "temperature_c": alert.temperature_c,
+                       "conditions": alert.conditions, "raised_at": alert.raised_at,
+                       "stations": [v.ws_id for v in views if location_key(v.location) == alert.location_key]})
+    return {"time": _now(), "alerts": alerts, "readings": state.weather_readings(),
+            "held_stations": [v.ws_id for v in views if v.weather_hold]}
+
+
+def _sync_holds(owner: Any) -> None:
+    sync = getattr(owner._service, "sync_weather_holds", None)
+    if callable(sync):
+        try:
+            sync()
+        except Exception:
+            LOGGER.exception("Could not send the weather hold to the stations; the periodic sync will retry")
+
+
+def _location(raw: str) -> str:
+    location = " ".join(raw.split())
+    if not 1 <= len(location) <= LOCATION_MAX or not location_key(location) \
+            or not all(ch.isalnum() or ch in " ,.'-" for ch in location):
+        raise ValueError(f"location must be 1-{LOCATION_MAX} letters, digits, spaces or ,.'-")
+    return location
+
+
+def _body(handler: Any, *, required: set[str], allowed: set[str]) -> dict[str, Any]:
+    body = handler._read_command()
+    unknown = set(body) - allowed
+    if unknown:
+        raise ValueError(f"unknown field(s): {', '.join(sorted(unknown))}")
+    missing = required - set(body)
+    if missing:
+        raise ValueError(f"missing field(s): {', '.join(sorted(missing))}")
+    return body
+
+
+def _optional_number(body: dict[str, Any], name: str) -> float | None:
+    value = body.get(name)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not -100 <= value <= 100:
+        raise ValueError(f"{name} must be a number between -100 and 100")
+    return float(value)
+
+
+def _optional_text(body: dict[str, Any], name: str, limit: int) -> str | None:
+    value = body.get(name)
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > limit or any(ord(ch) < 32 for ch in value):
+        raise ValueError(f"{name} must be text of at most {limit} characters")
+    return value.strip() or None
 
 
 def _idempotency_key(handler: Any) -> str:

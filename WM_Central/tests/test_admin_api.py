@@ -426,7 +426,7 @@ class CentralAdminApiTests(DatabaseTestCase):
         fake_server.stop.assert_called_once()
         fake_admin_ctor.assert_called_once_with(
             "0.0.0.0", 8080, "secret-test-token", fake_state, fake_service,
-            require_forwarded_https=True, read_token=None,
+            require_forwarded_https=True, read_token=None, weather_token=None,
         )
         fake_admin_ctor.return_value.start.assert_called_once()
         fake_admin_ctor.return_value.stop.assert_called_once()

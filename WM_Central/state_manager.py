@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Iterator
 
 from .audit import CENTRAL, KEYS
-from .database import Database
+from .database import Database, location_key
 from .models import (
     AdminState,
     EndReason,
@@ -15,6 +15,7 @@ from .models import (
     StationCredential,
     StationStatus,
     StationView,
+    WeatherAlert,
 )
 
 
@@ -27,6 +28,7 @@ def effective_status(
     admin_state: AdminState,
     has_open_fault: bool,
     irrigation_status: IrrigationStatus | None,
+    weather_hold: bool = False,
 ) -> StationStatus:
     if not connected:
         return StationStatus.DISCONNECTED
@@ -36,6 +38,8 @@ def effective_status(
         return StationStatus.OUT_OF_SERVICE
     if irrigation_status is IrrigationStatus.WATERING:
         return StationStatus.WATERING
+    if weather_hold:
+        return StationStatus.OUT_OF_SERVICE
     return StationStatus.AVAILABLE
 
 
@@ -74,6 +78,7 @@ class StateManager:
         self._connections: dict[str, Any] = {}
         self._telemetry: dict[str, tuple[float | None, float | None]] = {}
         self._termination_outgoing: Any = None
+        self._weather_readings: dict[str, dict[str, Any]] = {}
 
         for irrigation in self._db.list_irrigations():
             if irrigation.total_volume_l is not None:
@@ -213,6 +218,30 @@ class StateManager:
             LOGGER.info("WS %s ACTIVATED", ws_id)
         return CommandOutcome(ok)
 
+    def weather_alert_for(self, location: str | None, alerts: dict[str, WeatherAlert] | None = None) -> WeatherAlert | None:
+        alerts = self._db.weather_alerts() if alerts is None else alerts
+        return alerts.get(location_key(location))
+
+    def weather_hold_of(self, ws_id: str) -> WeatherAlert | None:
+        station = self._db.get_station(ws_id)
+        return self.weather_alert_for(station.location) if station is not None else None
+
+    def stations_at(self, location: str) -> list[str]:
+        key = location_key(location)
+        return [s.ws_id for s in self._db.list_stations(registered_only=True) if location_key(s.location) == key]
+
+    def set_weather_reading(self, location: str, reading: dict[str, Any]) -> None:
+        with self._lock:
+            self._weather_readings[location_key(location)] = {"location": location.strip(), **reading}
+
+    def weather_readings(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for _, r in sorted(self._weather_readings.items())]
+
+    def forget_weather_reading(self, location: str) -> None:
+        with self._lock:
+            self._weather_readings.pop(location_key(location), None)
+
     def status_of(self, ws_id: str) -> StationStatus | None:
         for view in self.snapshot():
             if view.ws_id == ws_id:
@@ -224,17 +253,20 @@ class StateManager:
             stations = self._db.list_stations(registered_only=registered_only)
             faults = self._db.open_faults()
             live = self._db.live_irrigations()
+            alerts = self._db.weather_alerts()
             connected = set(self._connections)
 
         views: list[StationView] = []
         for station in stations:
             irrigation = live.get(station.ws_id)
             fault = faults.get(station.ws_id)
+            held = location_key(station.location) in alerts
             status = effective_status(
                 connected=station.ws_id in connected,
                 admin_state=station.admin_state,
                 has_open_fault=fault is not None,
                 irrigation_status=irrigation.status if irrigation else None,
+                weather_hold=held,
             )
             views.append(
                 StationView(
@@ -250,6 +282,7 @@ class StateManager:
                     fault=f"{fault.fault_type}: {fault.details}" if fault else None,
                     flow_rate_lpm=self._telemetry.get(station.ws_id, (None, None))[0],
                     accumulated_volume_liters=self._telemetry.get(station.ws_id, (None, None))[1],
+                    weather_hold=held,
                 )
             )
         return views

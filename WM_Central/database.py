@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterator
 from common.kafka_contract import CENTRAL_OPERATOR_ID, LOCAL_OPERATOR_ID, message_key
 
 from .models import (
+    WeatherAlert,
     AdminState,
     DenyReason,
     EndReason,
@@ -47,6 +48,10 @@ MAX_WS_ID_LENGTH = 64
 RESERVED_WS_IDS = frozenset({"all"})
 
 _LIVE_SQL = "('AUTHORIZED', 'WATERING')"
+
+
+def location_key(location: str | None) -> str:
+    return (location or "").split(",", 1)[0].strip().casefold()
 
 
 def utc_now() -> str:
@@ -183,9 +188,11 @@ class Database:
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='irrigations'"
         ).fetchone()
         if row is None or all(reason in row["sql"] for reason in (
-            "ENGINE_BLOCKED", "ENGINE_FAILED", "MONITOR_UNAVAILABLE", "TARGET_VOLUME",
+            "ENGINE_BLOCKED", "ENGINE_FAILED", "MONITOR_UNAVAILABLE", "TARGET_VOLUME", "WEATHER_ALERT",
         )):
             return
+        legacy_columns = {r["name"] for r in conn.execute("PRAGMA table_info(irrigations)")}
+        volume = "requested_volume_l" if "requested_volume_l" in legacy_columns else "NULL"
         conn.execute("PRAGMA foreign_keys = OFF")
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -196,7 +203,7 @@ class Database:
                 ws_id TEXT NOT NULL REFERENCES watering_stations (ws_id),
                 operator_id TEXT REFERENCES operators (operator_id),
                 status TEXT NOT NULL CHECK (status IN ('DENIED', 'AUTHORIZED', 'WATERING', 'ENDED')),
-                deny_reason TEXT CHECK (deny_reason IN ('WS_DISCONNECTED', 'WS_LEAK', 'WS_OUT_OF_SERVICE', 'WS_BUSY', 'OPERATOR_INACTIVE', 'ENGINE_BLOCKED', 'ENGINE_FAILED', 'MONITOR_UNAVAILABLE')),
+                deny_reason TEXT CHECK (deny_reason IN ('WS_DISCONNECTED', 'WS_LEAK', 'WS_OUT_OF_SERVICE', 'WS_BUSY', 'OPERATOR_INACTIVE', 'ENGINE_BLOCKED', 'ENGINE_FAILED', 'MONITOR_UNAVAILABLE', 'WEATHER_ALERT')),
                 requested_duration_s INTEGER CHECK (requested_duration_s IS NULL OR requested_duration_s > 0),
                 requested_volume_l REAL CHECK (requested_volume_l IS NULL OR requested_volume_l > 0),
                 requested_at TEXT NOT NULL,
@@ -214,8 +221,8 @@ class Database:
                  requested_duration_s, requested_volume_l, requested_at, started_at, ended_at, duration_s,
                  total_volume_l, end_reason)
                 SELECT irrigation_id, request_id, ws_id, operator_id, status, deny_reason,
-                       requested_duration_s, NULL, requested_at, started_at, ended_at, duration_s,
-                       total_volume_l, end_reason FROM irrigations_legacy""")
+                       requested_duration_s, {volume}, requested_at, started_at, ended_at, duration_s,
+                       total_volume_l, end_reason FROM irrigations_legacy""".format(volume=volume))
             conn.execute("DROP TABLE irrigations_legacy")
             conn.execute("COMMIT")
         except BaseException:
@@ -304,6 +311,35 @@ class Database:
             conn.execute("DELETE FROM station_keys WHERE ws_id = ?", (ws_id,))
         return cursor.rowcount > 0
 
+
+    def raise_weather_alert(self, location: str, reason: str, temperature_c: float | None = None,
+                            conditions: str | None = None, source_ip: str | None = None) -> bool:
+        key = location_key(location)
+        if not key:
+            raise ValueError("location is required")
+        with self.transaction() as conn:
+            row = conn.execute("SELECT reason FROM weather_alerts WHERE location_key = ?", (key,)).fetchone()
+            if row is None:
+                conn.execute("INSERT INTO weather_alerts (location_key, location, reason, temperature_c, conditions, "
+                             "raised_at, raised_by_ip) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                             (key, location.strip(), reason, temperature_c, conditions, self._clock(), source_ip))
+                return True
+            conn.execute("UPDATE weather_alerts SET reason = ?, temperature_c = ?, conditions = ? WHERE location_key = ?",
+                         (reason, temperature_c, conditions, key))
+            return row["reason"] != reason
+
+    def cancel_weather_alert(self, location: str) -> WeatherAlert | None:
+        key = location_key(location)
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM weather_alerts WHERE location_key = ?", (key,)).fetchone()
+            if row is None:
+                return None
+            conn.execute("DELETE FROM weather_alerts WHERE location_key = ?", (key,))
+        return _weather_alert(row)
+
+    def weather_alerts(self) -> dict[str, WeatherAlert]:
+        rows = self._all("SELECT * FROM weather_alerts ORDER BY location_key")
+        return {row["location_key"]: _weather_alert(row) for row in rows}
 
     def issue_station_key(self, ws_id: str, *, renew: bool = False) -> tuple[str, int | None, bytes | None]:
         now = self._clock()
@@ -659,3 +695,9 @@ def _irrigation(row: sqlite3.Row) -> IrrigationRecord:
         end_reason=EndReason(row["end_reason"]) if row["end_reason"] else None,
         requested_volume_l=row["requested_volume_l"] if "requested_volume_l" in row.keys() else None,
     )
+
+
+def _weather_alert(row: Any) -> WeatherAlert:
+    return WeatherAlert(location_key=row["location_key"], location=row["location"], reason=row["reason"],
+                        temperature_c=row["temperature_c"], conditions=row["conditions"],
+                        raised_at=row["raised_at"])

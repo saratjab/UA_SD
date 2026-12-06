@@ -101,6 +101,7 @@ def main(argv: list[str] | None = None) -> int:
             kafka,
             require_forwarded_https=config.admin_require_forwarded_https,
             read_token=getattr(config, "api_read_token", None),
+            weather_token=getattr(config, "weather_api_token", None),
         )
         if kafka is not None and config.admin_port > 0
         else None
@@ -164,6 +165,11 @@ def _outbox_loop(service: CentralKafkaService, stop: threading.Event) -> None:
                 service.prune_outbox()
             except Exception:
                 LOGGER.exception("Could not prune delivered outbox messages")
+        if ticks % 2 == 0:
+            try:
+                service.sync_weather_holds()
+            except Exception:
+                LOGGER.exception("Could not sync weather holds with the stations")
         if ticks % int(service.HEARTBEAT_INTERVAL_SECONDS) == 0:
             try:
                 service.publish_heartbeat()

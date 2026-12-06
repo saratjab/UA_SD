@@ -19,7 +19,7 @@ from common.message_crypto import MessageCipher, NoStationKey, UndecryptableMess
 from . import audit
 from .audit import Actor
 from .database import Database
-from .models import DenyReason, EndReason, IrrigationRecord, IrrigationStatus, StationStatus
+from .models import AdminState, DenyReason, EndReason, IrrigationRecord, IrrigationStatus, StationStatus
 from .state_manager import StateManager
 
 LOGGER = logging.getLogger(__name__)
@@ -46,6 +46,8 @@ class CentralKafkaService:
         self.latest_telemetry: dict[str, LatestTelemetry] = {}
         self.started_at = utc_timestamp()
         self._outbox_flush_lock = threading.Lock()
+        self._weather_sent: dict[str, str | None] = {}
+        self._weather_lock = threading.Lock()
         state.set_termination_outgoing(self._central_termination_outgoing)
         self.flush_outbox()
 
@@ -305,6 +307,9 @@ class CentralKafkaService:
                           StationStatus.LEAK: DenyReason.WS_LEAK,
                           StationStatus.OUT_OF_SERVICE: DenyReason.WS_OUT_OF_SERVICE,
                           StationStatus.WATERING: DenyReason.WS_BUSY}.get(status)
+                if (reason is DenyReason.WS_OUT_OF_SERVICE and station.admin_state is AdminState.ACTIVE
+                        and self.state.weather_hold_of(ws_id) is not None):
+                    reason = DenyReason.WEATHER_ALERT
             outgoing = []
             if reason is None:
                 outgoing.extend([
@@ -416,7 +421,8 @@ class CentralKafkaService:
                       "ENGINE_FAILED": DenyReason.ENGINE_FAILED,
                       "MONITOR_UNAVAILABLE": DenyReason.MONITOR_UNAVAILABLE,
                       "ENGINE_BUSY": DenyReason.WS_BUSY,
-                      "COMMAND_EXPIRED": DenyReason.ENGINE_FAILED}.get(payload.get("reason"))
+                      "COMMAND_EXPIRED": DenyReason.ENGINE_FAILED,
+                      "WEATHER_ALERT": DenyReason.WEATHER_ALERT}.get(payload.get("reason"))
             if payload.get("reason") not in COMMAND_REJECTION_REASONS or reason is None:
                 raise MessageValidationError("invalid command rejection reason")
             outgoing = [self._outgoing(OPERATOR_EVENTS, "COMMAND_REJECTED", payload, f"rejected:{request_id}", operator_id=record.operator_id, ws_id=ws_id, request_id=request_id, key=record.operator_id)] if record.operator_id else []
@@ -473,6 +479,36 @@ class CentralKafkaService:
                       request_id=request_id, detail=describe(payload))
         self.handle_activation(message)
         return request_id
+
+    def sync_weather_holds(self) -> list[tuple[str, str]]:
+        sent: list[tuple[str, str]] = []
+        connected = self.state.connected_ws_ids()
+        alerts = self.db.weather_alerts()
+        with self._weather_lock:
+            for ws_id in list(self._weather_sent):
+                if ws_id not in connected:
+                    del self._weather_sent[ws_id]
+            for station in self.db.list_stations(registered_only=True):
+                if station.ws_id not in connected:
+                    continue
+                alert = self.state.weather_alert_for(station.location, alerts)
+                desired = alert.location_key if alert else None
+                if station.ws_id in self._weather_sent and self._weather_sent[station.ws_id] == desired:
+                    continue
+                event_type = "WEATHER_HOLD" if alert else "WEATHER_RELEASE"
+                payload: dict[str, Any] = ({"location": alert.location, "reason": alert.reason} if alert
+                                           else {"location": station.location})
+                self._weather_sent[station.ws_id] = desired
+                self.db.add_outgoing(*self._outgoing(WS_COMMANDS, event_type, payload,
+                                                     f"weather:{station.ws_id}:{uuid4()}", ws_id=station.ws_id))
+                sent.append((station.ws_id, event_type))
+                if alert is not None:
+                    LOGGER.warning("WEATHER_HOLD sent to %s (%s: %s)", station.ws_id, alert.location, alert.reason)
+                else:
+                    LOGGER.info("WEATHER_RELEASE sent to %s", station.ws_id)
+        if sent:
+            self.flush_outbox()
+        return sent
 
     def issue_station_command(self, event_type: str, ws_id: str, *, request_id: str | None = None,
                               command_id: str | None = None) -> bool:
