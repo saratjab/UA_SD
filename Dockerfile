@@ -17,6 +17,7 @@ COPY WM_Central/ ./WM_Central/
 COPY WM_Registry/ ./WM_Registry/
 COPY WM_WS/ ./WM_WS/
 COPY WM_FO/ ./WM_FO/
+COPY WM_W/ ./WM_W/
 
 USER app
 

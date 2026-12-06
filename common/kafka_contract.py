@@ -1,4 +1,3 @@
-"""Shared Kafka topic names, envelopes and strict JSON validation."""
 from __future__ import annotations
 
 import json
@@ -11,16 +10,11 @@ WS_COMMANDS = "wm.ws.commands"
 WS_EVENTS = "wm.ws.events"
 OPERATOR_EVENTS = "wm.operator.events"
 
-# Reserved requester identities. Field Operators use their own registered IDs
-# from the WM_FO app only; Central and a station's own menu use these.
 CENTRAL_OPERATOR_ID = "CENTRAL"
 LOCAL_OPERATOR_ID = "LOCAL"
 RESERVED_OPERATOR_IDS = frozenset({CENTRAL_OPERATOR_ID, LOCAL_OPERATOR_ID})
 
-# Central -> every FO on OPERATOR_EVENTS (operator_id=CENTRAL): "WM_Central is up".
 CENTRAL_HEARTBEAT = "CENTRAL_HEARTBEAT"
-# FO -> Central on ACTIVATION_REQUESTS: "what happened to request X?" (resync
-# after a Central outage); payload {"target_request_id": X}.
 IRRIGATION_STATUS_REQUEST = "IRRIGATION_STATUS_REQUEST"
 
 TOPIC_KEYS = {
@@ -32,7 +26,6 @@ TOPIC_KEYS = {
 
 
 def message_key(topic: str, message: dict[str, Any]) -> str | None:
-    """Return the per-entity partition key assigned to a topic."""
     if topic == ACTIVATION_REQUESTS and message.get("event_type") == "AVAILABLE_STATIONS_REQUEST":
         value = message.get("operator_id")
         return value if isinstance(value, str) and value else None
@@ -46,6 +39,7 @@ COMMAND_REJECTION_REASONS = frozenset({
     "MONITOR_UNAVAILABLE",
     "ENGINE_BUSY",
     "COMMAND_EXPIRED",
+    "WEATHER_ALERT",
 })
 
 REQUIRED = ("event_type", "message_id", "timestamp", "payload")
