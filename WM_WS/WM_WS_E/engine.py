@@ -38,6 +38,7 @@ class WateringStationEngine:
         )
         self.failed = False
         self.blocked = False
+        self.weather_hold: str | None = None
         self.central_reachable = True
         self.central_session: int | None = None
         self.central_down_since: str | None = None
@@ -285,6 +286,9 @@ class WateringStationEngine:
             return False
         if self.failed or self.blocked:
             LOGGER.warning("Irrigation rejected while Engine is failed")
+            return False
+        if self.weather_hold:
+            LOGGER.warning("Irrigation rejected: out of service by WM_W weather alert (%s)", self.weather_hold)
             return False
         request = IrrigationRequest(operator_id=operator_id, duration_seconds=duration_seconds,
                                     target_volume_liters=target_volume_liters)

@@ -53,10 +53,12 @@ class EngineKafkaService:
             CREATE TABLE IF NOT EXISTS engine_active (ws_id TEXT PRIMARY KEY, request_id TEXT, operator_id TEXT, duration REAL, target_volume REAL, elapsed REAL, volume REAL, end_reason TEXT);
             CREATE TABLE IF NOT EXISTS engine_outbox (message_id TEXT PRIMARY KEY, message_json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS engine_requests (request_id TEXT PRIMARY KEY, status TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS engine_weather (ws_id TEXT PRIMARY KEY, reason TEXT NOT NULL);
         """)
         active_columns = {row[1] for row in self._store.execute("PRAGMA table_info(engine_active)")}
         if "target_volume" not in active_columns:
             self._store.execute("ALTER TABLE engine_active ADD COLUMN target_volume REAL")
+        self._restore_weather_hold()
         self._restore_interrupted_request()
         engine.irrigation.telemetry_callback = self.on_telemetry
         engine.irrigation.result_callback = self.on_result
@@ -152,6 +154,7 @@ class EngineKafkaService:
                     reason = (
                         "ENGINE_FAILED" if self.engine.failed else
                         "ENGINE_BLOCKED" if self.engine.blocked else
+                        "WEATHER_ALERT" if getattr(self.engine, "weather_hold", None) else
                         "MONITOR_UNAVAILABLE"
                     )
                     self._reject_start(request_id, operator_id, reason); return
@@ -179,7 +182,32 @@ class EngineKafkaService:
             if request_id: LOGGER.info("%s requested for %s", event_type, request_id)
         elif event_type == "ACTIVATE_WS":
             if not self.engine.failed: self.engine.blocked = False
+        elif event_type == "WEATHER_HOLD":
+            payload = message.get("payload") or {}
+            reason = f"{payload.get('location') or '?'}: {payload.get('reason') or 'weather alert'}"[:200]
+            self._set_weather_hold(reason)
+            LOGGER.warning("Out of service by WM_W weather alert (%s)%s", reason,
+                           "; the irrigation in progress continues to its normal end"
+                           if self.engine.irrigation.state.value != "IDLE" else "")
+        elif event_type == "WEATHER_RELEASE":
+            if getattr(self.engine, "weather_hold", None):
+                LOGGER.info("WM_W weather alert cancelled; station back in service")
+            self._set_weather_hold(None)
         else: raise MessageValidationError("unsupported command")
+
+    def _set_weather_hold(self, reason: str | None) -> None:
+        ws_id = "station"  
+        with self._lock:
+            self.engine.weather_hold = reason
+            if reason:
+                self._store.execute("INSERT OR REPLACE INTO engine_weather (ws_id, reason) VALUES (?, ?)", (ws_id, reason))
+            else:
+                self._store.execute("DELETE FROM engine_weather WHERE ws_id = ?", (ws_id,))
+
+    def _restore_weather_hold(self) -> None:
+        row = self._store.execute("SELECT reason FROM engine_weather WHERE ws_id = 'station'").fetchone()
+        if row is not None:
+            self.engine.weather_hold = row[0]
 
     def _reject_start(self, request_id: str, operator_id: str, reason: str) -> None:
         with self._lock:

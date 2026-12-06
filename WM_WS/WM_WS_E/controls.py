@@ -146,6 +146,7 @@ class StationControls:
             "valve_open": bool(getattr(irrigation.valve, "is_open", False)),
             "failed": engine.failed,
             "blocked": engine.blocked,
+            "weather_hold": getattr(engine, "weather_hold", None),
             "monitor": {"connected": engine.monitor_available,
                         "host": engine.config.monitor_host, "port": engine.config.monitor_port},
             "central": {"reachable": engine.central_reachable, "via": "WM_WS_M",
