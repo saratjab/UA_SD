@@ -259,7 +259,8 @@ class ApiCentralTests(DatabaseTestCase):
         self.assertEqual(self.call("POST", "/api/v1/stations/WS_001/irrigation",
                                    {"duration_seconds": 5, "target_volume_liters": 2}, token=ADMIN_TOKEN)[0], 400)
         self.assertEqual(self.call("DELETE", "/api/v1/stations/WS_001/irrigation", token=ADMIN_TOKEN)[0], 409)
-        self.assertEqual(self.call("POST", "/api/v1/stations/all/irrigation", {}, token=ADMIN_TOKEN)[0], 400)
+        self.assertEqual(self.call("POST", "/api/v1/stations/all/irrigation", {"duration_seconds": 0},
+                                   token=ADMIN_TOKEN)[0], 400)
 
     def test_until_stopped_irrigation_with_empty_body(self) -> None:
         status, body = self.call("POST", "/api/v1/stations/WS_001/irrigation", {}, token=ADMIN_TOKEN)
@@ -314,7 +315,7 @@ class ApiCentralTests(DatabaseTestCase):
                                    token=ADMIN_TOKEN)[0], 400)
         self.assertEqual(self.call("PUT", "/api/v1/stations/WS_404/activation", {"state": "BLOCKED"},
                                    token=ADMIN_TOKEN)[0], 404)
-        self.assertEqual(self.call("PUT", "/api/v1/stations/all/activation", {"state": "BLOCKED"},
+        self.assertEqual(self.call("PUT", "/api/v1/stations/all/activation", {"state": "MAYBE"},
                                    token=ADMIN_TOKEN)[0], 400)
         self.assertEqual(self.call("PUT", "/api/v1/stations/WS_001/activation", {"state": "BLOCKED"},
                                    token=ADMIN_TOKEN, headers={"Idempotency-Key": "nope"})[0], 400)
@@ -331,6 +332,52 @@ class ApiCentralTests(DatabaseTestCase):
         self.assertEqual(self.call("DELETE", "/api/v1/stations/WS_001/key", token=ADMIN_TOKEN)[0], 409)
         outcomes = [e["outcome"] for e in reversed(self.audit_actions("API_COMMAND"))]
         self.assertEqual(outcomes, ["SUCCESS", "FAILURE"])
+
+
+
+    def test_all_stations_routes_need_the_admin_token(self) -> None:
+        for method, path, body in (("POST", "/api/v1/stations/all/irrigation", {}),
+                                   ("DELETE", "/api/v1/stations/all/irrigation", None),
+                                   ("PUT", "/api/v1/stations/all/activation", {"state": "BLOCKED"}),
+                                   ("DELETE", "/api/v1/stations/all/key", None)):
+            self.assertEqual(self.call(method, path, body)[0], 403, path)
+        self.assertEqual(self.db.get_station("WS_001").admin_state.value, "ACTIVE")
+        self.assertEqual(self.db.station_key_info("WS_001")["state"], "ACTIVE")
+
+    def test_start_and_stop_irrigation_on_all_stations(self) -> None:
+        self.call("PUT", "/api/v1/stations/WS_002/activation", {"state": "BLOCKED"}, token=ADMIN_TOKEN)
+        status, body = self.call("POST", "/api/v1/stations/all/irrigation", {"duration_seconds": 30},
+                                 token=ADMIN_TOKEN)
+        self.assertEqual(status, 200, body)
+        by_station = {r["station_id"]: r for r in body["results"]}
+        self.assertEqual(by_station["WS_001"]["status"], "AUTHORIZED")
+        self.assertEqual((by_station["WS_002"]["status"], by_station["WS_002"]["reason"]), ("SKIPPED", "OUT_OF_SERVICE"))
+        self.assertEqual(set(self.db.live_irrigations()), {"WS_001"})
+        status, body = self.call("DELETE", "/api/v1/stations/all/irrigation", token=ADMIN_TOKEN)
+        self.assertEqual((status, [r["station_id"] for r in body["results"]]), (200, ["WS_001"]))
+        entry = self.audit_actions("API_COMMAND")[1]
+        self.assertEqual((entry["ws_id"], entry["details"]["scope"], entry["details"]["stations"]),
+                         (None, "all", ["WS_001"]))
+
+    def test_block_and_activate_all_stations(self) -> None:
+        status, body = self.call("PUT", "/api/v1/stations/ALL/activation", {"state": "BLOCKED"}, token=ADMIN_TOKEN)
+        self.assertEqual(status, 200, body)
+        self.assertEqual({r["station_id"] for r in body["results"] if r["accepted"]}, {"WS_001", "WS_002"})
+        self.assertTrue(all(s.admin_state.value == "BLOCKED" for s in self.db.list_stations()))
+        status, _ = self.call("PUT", "/api/v1/stations/all/activation", {"state": "ACTIVE"}, token=ADMIN_TOKEN)
+        self.assertEqual(status, 200)
+        self.assertTrue(all(s.admin_state.value == "ACTIVE" for s in self.db.list_stations()))
+
+    def test_restore_keys_of_all_stations(self) -> None:
+        self.db.issue_station_key("WS_002")
+        status, body = self.call("DELETE", "/api/v1/stations/all/key", token=ADMIN_TOKEN)
+        self.assertEqual(status, 200, body)
+        self.assertEqual({r["station_id"]: r["revoked_key_version"] for r in body["results"]},
+                         {"WS_001": 1, "WS_002": 1})
+        self.assertTrue(self.conn1.closed)
+        self.assertEqual({self.db.station_key_info(ws)["state"] for ws in ("WS_001", "WS_002")}, {"REVOKED"})
+        status, body = self.call("DELETE", "/api/v1/stations/all/key", token=ADMIN_TOKEN)
+        self.assertEqual(status, 409, body)
 
 
 class ApiCentralConfigTests(DatabaseTestCase):

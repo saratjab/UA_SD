@@ -280,10 +280,11 @@ def _write(owner: Any, handler: Any, method: str, segments: list[str]) -> None:
         return
 
     actor = _actor(handler, ADMIN)
+    all_stations = command["station_id"].lower() == "all"
+    if all_stations:
+        command["station_id"] = "all"
     status: HTTPStatus
     try:
-        if command["station_id"].lower() == "all":
-            raise ValueError("API_Central acts on one station at a time")
         response, status = admin_api._execute_command(owner, command, _idempotency_key(handler), actor)
     except LookupError as exc:
         response, status = {"error": str(exc)}, HTTPStatus.NOT_FOUND
@@ -294,10 +295,13 @@ def _write(owner: Any, handler: Any, method: str, segments: list[str]) -> None:
     results = response.get("results") or []
     reasons = [r.get("reason") for r in results if r.get("reason")]
     owner._state.audit(API, "API_COMMAND", "SUCCESS" if status == HTTPStatus.OK else "FAILURE", actor=actor,
-                       ws_id=command["station_id"] if valid_ws_id(command["station_id"]) else None,
+                       ws_id=command["station_id"] if not all_stations and valid_ws_id(command["station_id"]) else None,
                        method=method, command=command["action"], http_status=int(status),
                        duration_seconds=command.get("duration_seconds"),
                        target_volume_liters=command.get("target_volume_liters"),
+                       scope="all" if all_stations else "station",
+                       stations=[r["station_id"] for r in results
+                                 if r.get("accepted") or r.get("status") == "AUTHORIZED"] if all_stations else None,
                        error=response.get("error") or (reasons[0] if reasons else None))
     handler._reply(status, response)
 

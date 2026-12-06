@@ -133,6 +133,12 @@ class StationKeyDatabaseTests(unittest.TestCase):
         self.db.initialize()
         self.db.registry_register("WS_001", "Alicante", iterations=1000)
 
+    def test_all_is_reserved_and_cannot_be_registered(self) -> None:
+        for ws_id in ("all", "ALL", "All"):
+            result = self.db.registry_register(ws_id, "Alicante", iterations=1000)
+            self.assertEqual((result.ok, result.reason), (False, "reserved_ws_id"), ws_id)
+        self.assertFalse(self.db.is_registered("all"))
+
     def test_issue_reuse_revoke_and_renew(self) -> None:
         outcome, version, key = self.db.issue_station_key("WS_001")
         self.assertEqual((outcome, version, len(key)), ("issued", 1, 32))

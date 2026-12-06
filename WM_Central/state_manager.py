@@ -133,6 +133,10 @@ class StateManager:
                 close()
         return revoked
 
+    def restore_all_keys(self, actor: Any = None) -> list[tuple[str, int | None]]:
+        return [(view.ws_id, self.restore_keys(view.ws_id, actor=actor))
+                for view in self.snapshot(registered_only=True)]
+
     def key_info(self, ws_id: str) -> dict[str, Any]:
         return self._db.station_key_info(ws_id)
 

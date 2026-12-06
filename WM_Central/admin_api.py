@@ -429,7 +429,17 @@ def _execute_command(owner: CentralAdminServer, body: dict[str, Any], idempotenc
     results: list[dict[str, Any]] = []
     if action == "restore_keys":
         if all_stations:
-            raise ValueError("restore_keys works on one station at a time")
+            for ws_id, revoked in owner._state.restore_all_keys(actor=actor):
+                if revoked is None:
+                    results.append({"station_id": ws_id, "accepted": False, "reason": "NO_ACTIVE_KEY"})
+                    continue
+                feed().record("LOCAL", f"WM_WS_M {ws_id}", "KEYS_RESTORED", ws_id=ws_id,
+                              detail=f"key v{revoked} revoked for all stations by the admin; "
+                                     "station offline until it authenticates again")
+                results.append({"station_id": ws_id, "accepted": True, "revoked_key_version": revoked})
+            if not any(row["accepted"] for row in results):
+                raise AdminConflict("no station has an active encryption key")
+            return {"results": results}, HTTPStatus.OK
         ws_id = targets[0]
         revoked = owner._state.restore_keys(ws_id, actor=actor)
         if revoked is None:
@@ -449,7 +459,10 @@ def _execute_command(owner: CentralAdminServer, body: dict[str, Any], idempotenc
             if isinstance(target, bool) or not isinstance(target, (int, float)) or not math.isfinite(target) or target <= 0:
                 raise ValueError("target_volume_liters must be a positive finite number")
         operator_id = CENTRAL_OPERATOR_ID
+        skipped: list[dict[str, Any]] = []
         if all_stations:
+            skipped = [{"station_id": ws_id, "status": "SKIPPED", "reason": stations[ws_id].status.value}
+                       for ws_id in targets if stations[ws_id].status is not StationStatus.AVAILABLE]
             targets = [ws_id for ws_id in targets if stations[ws_id].status is StationStatus.AVAILABLE]
         if not targets:
             raise AdminConflict("no eligible stations are available")
@@ -470,7 +483,7 @@ def _execute_command(owner: CentralAdminServer, body: dict[str, Any], idempotenc
                 "reason": record.deny_reason.value if record and record.deny_reason else None,
             })
         accepted = any(result["status"] == IrrigationStatus.AUTHORIZED.value for result in results)
-        return {"results": results}, HTTPStatus.OK if accepted else HTTPStatus.CONFLICT
+        return {"results": results + skipped}, HTTPStatus.OK if accepted else HTTPStatus.CONFLICT
 
     if action == "stop":
         live = owner._service.db.live_irrigations()

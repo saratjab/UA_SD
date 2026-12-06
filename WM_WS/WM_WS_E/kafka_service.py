@@ -215,6 +215,12 @@ class EngineKafkaService:
                 "target_volume_liters": self._target_volume_liters,
             }
 
+    def request_outcome(self, request_id: str) -> str | None:
+        with self._lock:
+            row = self._store.execute("SELECT status FROM engine_requests WHERE request_id=?",
+                                      (request_id,)).fetchone()
+        return row[0] if row else None
+
     def clear_local_stop(self, request_id: str) -> None:
         with self._lock:
             self._pending_local_stops.discard(request_id)

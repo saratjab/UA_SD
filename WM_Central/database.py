@@ -44,6 +44,7 @@ SCHEMA_PATH = DB_DIR / "schema.sql"
 SEED_DEV_PATH = DB_DIR / "seed_dev.sql"
 
 MAX_WS_ID_LENGTH = 64
+RESERVED_WS_IDS = frozenset({"all"})
 
 _LIVE_SQL = "('AUTHORIZED', 'WATERING')"
 
@@ -260,6 +261,8 @@ class Database:
 
         if not valid_ws_id(ws_id):
             return RegistryResult(False, "invalid_ws_id")
+        if ws_id.lower() in RESERVED_WS_IDS:
+            return RegistryResult(False, "reserved_ws_id")
         clean = clean_location(location)
         if clean is None:
             return RegistryResult(False, "invalid_location")

@@ -99,7 +99,13 @@ class CentralAdminApiTests(DatabaseTestCase):
         code, _ = self.post({"action": "restore_keys", "station_id": "WS_001"})
         self.assertEqual(code, 409)
         code, _ = self.post({"action": "restore_keys", "station_id": "all"})
-        self.assertEqual(code, 400)
+        self.assertEqual(code, 409)  
+        self.db.issue_station_key("WS_001", renew=True)
+        code, body = self.post({"action": "restore_keys", "station_id": "all"})
+        self.assertEqual(code, 200, body)
+        restored = [r for r in body["results"] if r["accepted"]]
+        self.assertEqual([(r["station_id"], r["revoked_key_version"]) for r in restored], [("WS_001", 2)])
+        self.assertTrue(all(r["reason"] == "NO_ACTIVE_KEY" for r in body["results"] if not r["accepted"]))
 
     def test_missing_and_invalid_credentials_are_rejected_without_reflection(self) -> None:
         with self.assertLogs("wm_central.admin_api", level="INFO") as captured:
@@ -316,7 +322,11 @@ class CentralAdminApiTests(DatabaseTestCase):
         self.state.disconnect("WS_002", self.state._connections["WS_002"])
         code, response = self.post({"action": "start", "station_id": "all", "duration_seconds": 5})
         self.assertEqual(code, 200)
-        self.assertEqual([row["station_id"] for row in response["results"]], ["WS_001"])
+        started = [row["station_id"] for row in response["results"] if row["status"] == "AUTHORIZED"]
+        self.assertEqual(started, ["WS_001"])
+        skipped = [(row["station_id"], row["reason"]) for row in response["results"] if row["status"] == "SKIPPED"]
+        self.assertEqual(skipped, [("WS_002", "DISCONNECTED")])
+        self.assertEqual(set(self.db.live_irrigations()), {"WS_001"})
 
     def test_stop_active_irrigation_uses_matching_request_id(self) -> None:
         code, started = self.post({"action": "start", "station_id": "WS_001", "duration_seconds": 60})

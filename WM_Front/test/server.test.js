@@ -163,6 +163,25 @@ test('writes need a session and the page header, then use the admin token', asyn
   assert.equal(upstreamRequests[0].headers.authorization, 'Bearer read-secret');
 });
 
+test('"all stations" actions need a session and are forwarded with the admin token', async () => {
+  const routes = [['POST', '/api/v1/stations/all/irrigation', '{"duration_seconds":60}'],
+    ['DELETE', '/api/v1/stations/all/irrigation'],
+    ['PUT', '/api/v1/stations/all/activation', '{"state":"BLOCKED"}'],
+    ['DELETE', '/api/v1/stations/all/key']];
+  upstreamRequests = [];
+  for (const [method, p, b] of routes) {
+    assert.equal((await get(`${frontUrl}${p}`, { method, headers: FRONT, body: b })).status, 401, p);
+  }
+  assert.equal(upstreamRequests.length, 0);
+  const { cookie } = await signIn();
+  upstreamRequests = [];
+  for (const [method, p, b] of routes) {
+    assert.equal((await get(`${frontUrl}${p}`, { method, headers: { ...FRONT, Cookie: cookie }, body: b })).status, 200, p);
+  }
+  assert.deepEqual(upstreamRequests.map((r) => `${r.method} ${r.url}`), routes.map(([m, p]) => `${m} ${p}`));
+  assert.ok(upstreamRequests.every((r) => r.headers.authorization === `Bearer ${ADMIN}`));
+});
+
 test('the allowlist covers the dashboard reads', async () => {
   for (const path of ['/api/v1/meta', '/api/v1/events/verify', '/api/v1/irrigations', '/api/v1/weather']) {
     assert.equal((await get(`${frontUrl}${path}`)).status, 200, path);

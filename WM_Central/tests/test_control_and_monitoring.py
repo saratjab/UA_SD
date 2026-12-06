@@ -46,6 +46,19 @@ class ControlAndMonitoringTests(DatabaseTestCase):
             execute_menu_choice("10", self.state, self.service, self.log, input_fn=lambda _p: "WS_001")
         self.assertIn("no active encryption key", "\n".join(captured.output))
 
+    def test_menu_option_12_restores_the_keys_of_all_stations_after_confirmation(self) -> None:
+        self.db.issue_station_key("WS_001")
+        self.db.issue_station_key("WS_002")
+        with self.assertLogs("central-test", level="INFO"):
+            execute_menu_choice("12", self.state, self.service, self.log, input_fn=lambda _p: "no")
+        self.assertEqual(self.db.station_key_info("WS_001")["state"], "ACTIVE")
+        with self.assertLogs("central-test", level="WARNING"):
+            self.assertTrue(execute_menu_choice("12", self.state, self.service, self.log, input_fn=lambda _p: "yes"))
+        self.assertEqual({self.db.station_key_info(ws)["state"] for ws in ("WS_001", "WS_002")}, {"REVOKED"})
+        with self.assertLogs("central-test", level="WARNING") as captured:
+            execute_menu_choice("12", self.state, self.service, self.log, input_fn=lambda _p: "yes")
+        self.assertIn("No station has an active encryption key", "\n".join(captured.output))
+
     def test_station_selection_resolves_single_and_all(self) -> None:
         self.assertEqual(select_station_ids("WS_002", self.state), ["WS_002"])
         self.assertEqual(select_station_ids("all", self.state), ["WS_001", "WS_002"])
@@ -139,14 +152,16 @@ class ControlAndMonitoringTests(DatabaseTestCase):
 
     def test_numbered_menu_dispatches_status_and_rejects_invalid_input(self) -> None:
         with self.assertLogs("central-test", level="ERROR") as captured:
-            self.assertTrue(execute_menu_choice("12", self.state, self.service, self.log))
+            self.assertTrue(execute_menu_choice("13", self.state, self.service, self.log))
             self.assertTrue(execute_menu_choice("1", self.state, self.service, self.log))
         self.assertIn("Invalid menu choice", "\n".join(captured.output))
 
     def test_menu_station_and_all_station_controls(self) -> None:
         execute_menu_choice("4", self.state, self.service, self.log, input_fn=lambda _: "WS_001")
         self.assertEqual(self.db.get_station("WS_001").admin_state.value, "BLOCKED")
-        execute_menu_choice("5", self.state, self.service, self.log)
+        execute_menu_choice("5", self.state, self.service, self.log, input_fn=lambda _: "no")
+        self.assertEqual(self.db.get_station("WS_002").admin_state.value, "ACTIVE")
+        execute_menu_choice("5", self.state, self.service, self.log, input_fn=lambda _: "yes")
         self.assertTrue(all(s.admin_state.value == "BLOCKED" for s in self.db.list_stations()))
         execute_menu_choice("6", self.state, self.service, self.log, input_fn=lambda _: "WS_001")
         execute_menu_choice("7", self.state, self.service, self.log)

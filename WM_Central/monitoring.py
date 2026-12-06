@@ -149,20 +149,33 @@ def _stdin_is_interactive() -> bool:
 def show_control_menu(logger: logging.Logger | None = None) -> None:
     logger = logger or logging.getLogger("wm_central.control")
     logger.info(
-        "Central controls:\n"
-        "  1. Display station status\n"
-        "  2. Start irrigation for one station\n"
-        "  3. Start irrigation on all eligible stations\n"
-        "  4. Block one station\n"
-        "  5. Block all stations\n"
-        "  6. Activate one station\n"
-        "  7. Activate all stations\n"
-        "  8. Stop irrigation on one station\n"
-        "  9. Stop all active irrigations\n"
-        " 10. Restore keys of one station (revoke its encryption key)\n"
-        " 11. Show the audit log (last 20 entries) and verify its integrity\n"
+        "Central controls\n"
+        "  Stations\n"
+        "     1. Display station status\n"
+        "  Irrigation\n"
+        "     2. Start irrigation on one station\n"
+        "     3. Start irrigation on all available stations\n"
+        "     8. Stop irrigation on one station\n"
+        "     9. Stop all active irrigations\n"
+        "  Activation\n"
+        "     4. Block one station\n"
+        "     5. Block all stations (asks for confirmation)\n"
+        "     6. Activate one station\n"
+        "     7. Activate all stations\n"
+        "  Security\n"
+        "    10. Restore keys of one station (revoke its encryption key)\n"
+        "    12. Restore keys of all stations (asks for confirmation)\n"
+        "    11. Show the audit log (last 20 entries) and verify its integrity\n"
         "  0. Close menu"
     )
+
+
+def _confirmed(read: Callable[[str], str], logger: logging.Logger, what: str) -> bool:
+    answer = read(f"{what} Type 'yes' to confirm: ").strip().lower()
+    if answer != "yes":
+        logger.info("Cancelled: nothing was changed")
+        return False
+    return True
 
 
 def execute_menu_choice(
@@ -185,14 +198,18 @@ def execute_menu_choice(
         return _stop_from_menu(choice == "9", state, service, logger, read)
     if choice == "10":
         return _restore_keys_from_menu(state, logger, read)
+    if choice == "12":
+        return _restore_all_keys_from_menu(state, logger, read)
     if choice == "11":
         return _show_audit(state, logger)
     if choice not in {"2", "3", "4", "5", "6", "7"}:
-        logger.error("Invalid menu choice %r. Enter a number from 0 to 11.", choice)
+        logger.error("Invalid menu choice %r. Enter a number from 0 to 12.", choice)
         return True
 
     action = {"2": "START", "3": "START", "4": "BLOCK", "5": "BLOCK", "6": "ACTIVATE", "7": "ACTIVATE"}[choice]
     all_stations = choice in {"3", "5", "7"}
+    if choice == "5" and not _confirmed(read, logger, "Every station goes out of service and running irrigations end."):
+        return True
     if all_stations:
         targets = [station.ws_id for station in state.snapshot(registered_only=True)]
         if choice == "3":
@@ -274,6 +291,27 @@ def _restore_keys_from_menu(state: StateManager, logger: logging.Logger, read: C
                   detail=f"key v{revoked} revoked from the Central menu; station offline until it authenticates again")
     logger.warning("Keys of station %s restored: key v%d revoked, station offline until its Monitor "
                    "authenticates again (Monitor menu option 3)", ws_id, revoked)
+    return True
+
+
+def _restore_all_keys_from_menu(state: StateManager, logger: logging.Logger, read: Callable[[str], str]) -> bool:
+    if not _confirmed(read, logger, "Every station is disconnected and its encryption key revoked."):
+        return True
+    restored = 0
+    for ws_id, revoked in state.restore_all_keys(actor=MENU_ACTOR):
+        if revoked is None:
+            logger.warning("Station %s has no active encryption key; skipped", ws_id)
+            continue
+        restored += 1
+        feed().record("LOCAL", f"WM_WS_M {ws_id}", "KEYS_RESTORED", ws_id=ws_id,
+                      detail=f"key v{revoked} revoked for all stations from the Central menu; "
+                             "station offline until it authenticates again")
+        logger.warning("Keys of station %s restored: key v%d revoked", ws_id, revoked)
+    if restored:
+        logger.warning("Keys of %d station(s) restored; each Monitor must authenticate again "
+                       "(Monitor menu option 3 or its web page)", restored)
+    else:
+        logger.warning("No station has an active encryption key")
     return True
 
 

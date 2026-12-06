@@ -65,7 +65,11 @@
     $("#btn-stop").disabled = !watering && !irr && !local.pending_request;
     $("#btn-fail").disabled = s.failed;
     $("#btn-clear").disabled = !s.failed;
-    $("#local-hint").textContent = local.pending_request ? "Waiting on request " + WM.shortId(local.pending_request) + "." : "";
+    $("#local-hint").textContent = local.pending_request
+      ? "Manual request " + WM.shortId(local.pending_request) + " sent to WM_Central" +
+        (local.pending_since ? " at " + WM.time(local.pending_since) : "") +
+        ", waiting for it to start the irrigation (Stop cancels it)."
+      : "";
 
     const last = s.last_completed;
     replace($("#last-completed"), last ? el("div", { class: "card flat", style: "padding:12px" },

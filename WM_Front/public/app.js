@@ -57,6 +57,9 @@
     BLOCKED: 'station blocked',
     DISCONNECTED: 'station disconnected',
     CENTRAL_RESTART: 'Central restarted',
+    NO_ACTIVE_KEY: 'no active key',
+    WATERING: 'already watering',
+    OUT_OF_SERVICE: 'blocked',
   };
   const reasonText = (code) => (code ? REASONS[code] || code.replaceAll('_', ' ').toLowerCase() : '');
   const OUTCOME_CLS = { ALERT: 'bad', FAILURE: 'warn', SUCCESS: 'ok', INFO: 'info' };
@@ -227,9 +230,9 @@
       el('button', { type: 'button', class: 'btn sm', onclick: () => { $('start-amount').value = String(value); } }, text)));
   }
   for (const b of $('start-mode').querySelectorAll('button')) b.addEventListener('click', () => setStartMode(b.dataset.mode));
-  function openStart(station) {
+  function openStart(station, title) {
     startTarget = station.station_id;
-    $('start-title').textContent = `Start irrigation on ${station.station_id}`;
+    $('start-title').textContent = title || `Start irrigation on ${station.station_id}`;
     $('start-error').textContent = '';
     setStartMode('duration');
     $('start-dialog').showModal();
@@ -246,8 +249,126 @@
       body = startMode === 'duration' ? { duration_seconds: amount } : { target_volume_liters: amount };
     }
     $('start-dialog').close();
+    if (startTarget === 'all') {
+      await actAll('Irrigation started', 'POST', '/api/v1/stations/all/irrigation', body);
+      return;
+    }
     await act(`Irrigation started on ${startTarget}`, 'POST', `/api/v1/stations/${startTarget}/irrigation`, body);
   });
+
+  const plural = (n, word) => `${n} station${n === 1 ? '' : 's'}${word ? ` ${word}` : ''}`;
+  function resultDone(r) {
+    return r.accepted === true || r.status === 'AUTHORIZED';
+  }
+  async function actAll(label, method, path, body) {
+    const res = await send(method, path, body);
+    const results = res.body.results || [];
+    const done = results.filter(resultDone);
+    const left = results.filter((r) => !resultDone(r));
+    const detail = left.map((r) => `${r.station_id}: ${reasonText(r.reason) || 'refused'}`).join(' · ');
+    if (res.ok) toast(`${label}: ${done.length} of ${results.length} stations`, left.length ? 'info' : 'ok', detail);
+    else {
+      toast(`${label}: not done`, 'bad', detail || explainFailure(res));
+      if (res.status === 401) applySession(false);
+    }
+    refresh();
+  }
+  function bulkActions() {
+    const all = state.stations;
+    const count = (pred) => all.filter(pred).length;
+    const available = count((s) => s.status === 'AVAILABLE' && !s.irrigation);
+    const watering = count((s) => Boolean(s.irrigation));
+    const blocked = count((s) => s.activation === 'BLOCKED');
+    const notBlocked = all.length - blocked;
+    const withKey = count((s) => s.key?.state === 'ACTIVE');
+    return [
+      ['Irrigation', [
+        { text: 'Start irrigation on all available stations…', note: plural(available, 'available'),
+          enabled: available > 0, why: 'No station is available',
+          run: () => openStart({ station_id: 'all' }, `Start irrigation on ${plural(available, 'available')}`) },
+        { text: 'Stop all irrigations', note: plural(watering, 'watering'), enabled: watering > 0,
+          why: 'No irrigation in progress',
+          run: async () => {
+            if (await confirmAction(`Stop all ${watering} irrigation${watering === 1 ? '' : 's'}?`,
+              'Every station that is watering stops now.', 'Stop all')) {
+              actAll('Irrigations stopped', 'DELETE', '/api/v1/stations/all/irrigation');
+            }
+          } },
+      ]],
+      ['Activation', [
+        { text: 'Block all stations', note: `${plural(notBlocked)} not blocked`, danger: true,
+          enabled: notBlocked > 0, why: 'All stations are already blocked',
+          run: async () => {
+            if (await confirmAction(`Block all ${all.length} stations?`,
+              `Every station goes out of service${watering ? ` and ${watering} running irrigation${watering === 1 ? '' : 's'} end now` : ''}. ` +
+              'Use "Activate all stations" to bring them back.', 'Block all stations')) {
+              actAll('Stations blocked', 'PUT', '/api/v1/stations/all/activation', { state: 'BLOCKED' });
+            }
+          } },
+        { text: 'Activate all stations', note: plural(blocked, 'blocked'), enabled: blocked > 0,
+          why: 'No station is blocked',
+          run: () => actAll('Stations activated', 'PUT', '/api/v1/stations/all/activation', { state: 'ACTIVE' }) },
+      ]],
+      ['Security', [
+        { text: 'Restore keys of all stations', note: plural(withKey, 'with a key'), danger: true,
+          enabled: withKey > 0, why: 'No station has an active key',
+          run: async () => {
+            if (await confirmAction('Restore the keys of all stations?',
+              'Every station is disconnected now and its encryption key is revoked; running irrigations end. ' +
+              'Each Monitor must authenticate again (Monitor page → Authenticate) to get a new key.', 'Restore all keys')) {
+              actAll('Keys restored', 'DELETE', '/api/v1/stations/all/key');
+            }
+          } },
+      ]],
+    ];
+  }
+  function closeBulkMenus(except) {
+    for (const host of document.querySelectorAll('[data-bulk-host]')) {
+      const menu = host.querySelector('.bulk-menu');
+      if (menu && menu !== except && !menu.hidden) {
+        menu.hidden = true;
+        host.querySelector('button[aria-haspopup]').setAttribute('aria-expanded', 'false');
+      }
+    }
+  }
+  function mountBulkMenu(host) {
+    const menu = el('div', { class: 'bulk-menu', role: 'menu', hidden: true });
+    const toggle = el('button', { type: 'button', class: 'btn sm', 'aria-haspopup': 'menu', 'aria-expanded': 'false' },
+      'All stations ▾');
+    const open = () => {
+      closeBulkMenus(menu);
+      menu.replaceChildren(...bulkActions().map(([title, items]) => el('div', { class: 'bulk-group', role: 'group', 'aria-label': title },
+        el('div', { class: 'bulk-group-title' }, title),
+        ...items.map((item) => el('button', {
+          type: 'button', role: 'menuitem', class: `bulk-item${item.danger ? ' danger' : ''}`,
+          disabled: !item.enabled, title: item.enabled ? null : item.why,
+          onclick: () => { close(); item.run(); },
+        }, item.text, el('small', {}, item.note))))));
+      menu.hidden = false;
+      toggle.setAttribute('aria-expanded', 'true');
+      menu.querySelector('.bulk-item:not(:disabled)')?.focus();
+    };
+    const close = () => {
+      menu.hidden = true;
+      toggle.setAttribute('aria-expanded', 'false');
+    };
+    toggle.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (menu.hidden) open(); else close();
+    });
+    menu.addEventListener('click', (event) => event.stopPropagation());
+    menu.addEventListener('keydown', (event) => {
+      const items = [...menu.querySelectorAll('.bulk-item:not(:disabled)')];
+      const index = items.indexOf(document.activeElement);
+      if (event.key === 'Escape') { close(); toggle.focus(); }
+      else if (event.key === 'ArrowDown' && items.length) { event.preventDefault(); items[(index + 1) % items.length].focus(); }
+      else if (event.key === 'ArrowUp' && items.length) { event.preventDefault(); items[(index - 1 + items.length) % items.length].focus(); }
+    });
+    host.replaceChildren(toggle, menu);
+  }
+  for (const host of document.querySelectorAll('[data-bulk-host]')) mountBulkMenu(host);
+  document.addEventListener('click', () => closeBulkMenus(null));
+  document.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeBulkMenus(null); });
 
   function stationActions(s) {
     if (!state.signedIn) return null;
@@ -303,6 +424,7 @@
   }
 
   function renderOverviewStations(stations) {
+    state.stations = stations;
     const box = $('overview-stations');
     if (!stations.length) {
       box.replaceChildren(el('p', { class: 'muted' }, 'No stations registered yet.'));
