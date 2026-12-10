@@ -13,7 +13,7 @@ from typing import Any
 
 from common import protocol
 from common.event_panel import feed
-from common.security import clean_location
+from common.security import clean_location, token_fingerprint
 from .central_client import CentralClient, describe_auth_failure
 from .config import MonitorConfig
 from .registry_client import REGISTRY_NOT_RESPONDING, CredentialStore, RegistryClient, RegistryError
@@ -475,7 +475,8 @@ class WateringStationMonitor:
             return {"ok": False, "error": "WM_Registry returned no token"}
         self.credential_store.save_token(body)
         info = self.credential_store.token_info(ws_id)
-        LOGGER.info("New WM_Registry token for %s (%s): valid %s s, expires %s", ws_id, why,
+        LOGGER.info("New WM_Registry token #%s for %s (%s): valid %s s, expires %s",
+                    token_fingerprint(body.get("token")), ws_id, why,
                     _seconds(body.get("token_ttl_seconds")), body.get("token_expires_at"))
         feed().record("IN", "WM_Registry", "TOKEN_ISSUED", ws_id=ws_id,
                       detail=f"token valid {_seconds(body.get('token_ttl_seconds'))} s, "
@@ -607,8 +608,8 @@ class WateringStationMonitor:
             })
             if isinstance(body.get("token"), str):
                 self.credential_store.save_token(body)
-            LOGGER.info("WS %s registered in WM_Registry; credential saved to %s%s", ws_id,
-                        self.credential_store.path, token_note)
+            LOGGER.info("WS %s registered in WM_Registry; credential saved to %s%s (token #%s)", ws_id,
+                        self.credential_store.path, token_note, token_fingerprint(body.get("token")))
             feed().record("IN", "WM_Registry", "REGISTERED", ws_id=ws_id,
                           detail=f"credential saved, location {clean}{token_note}")
         else:
