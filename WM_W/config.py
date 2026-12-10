@@ -19,6 +19,7 @@ class WeatherConfig:
     openweather_url: str
     panel_host: str
     panel_port: int
+    api_key_file: str | None = None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -57,11 +58,10 @@ def parse_args(argv: list[str] | None = None) -> WeatherConfig:
     if not token:
         parser.error("WEATHER_API_TOKEN is required (the weather-only API_Central token)")
     key = read_api_key(args.api_key_file)
-    if not key:
-        parser.error("set OPENWEATHER_API_KEY or put the key in --api-key-file")
     if args.interval <= 0:
         parser.error("--interval must be positive")
     if not 0 <= args.panel_port <= 65535:
         parser.error("--panel-port must be between 0 and 65535")
     return WeatherConfig(args.api_central_url.rstrip("/"), token, key, args.cities_file, args.interval,
-                         args.ca_cert, args.openweather_url, args.panel_host, args.panel_port)
+                         args.ca_cert, args.openweather_url, args.panel_host, args.panel_port,
+                         api_key_file=args.api_key_file)

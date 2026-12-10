@@ -7,8 +7,14 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import logging
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
+
+from common.reloadable import ReloadableFile, write_atomic
+
+LOGGER = logging.getLogger("wm_w.openweather")
 
 DEFAULT_URL = "https://api.openweathermap.org/data/2.5/weather"
 FROST_BELOW_C = 0.0
@@ -53,14 +59,56 @@ def evaluate(city: str, data: dict[str, Any]) -> Reading:
     return Reading(city, temperature, conditions[:64], bool(reasons), " + ".join(reasons) or None, name)
 
 
+class ApiKeySource:    
+    def __init__(self, path: str | None, environ: dict[str, str] | None = None) -> None:
+        env = os.environ if environ is None else environ
+        self.env_key = (env.get("OPENWEATHER_API_KEY") or "").strip()
+        self.path = Path(path) if path else None
+        self._file = (ReloadableFile(self.path, lambda text: text.strip(), min_interval=1.0,
+                                     label=f"OpenWeather API key file {self.path}", on_reload=self._reloaded)
+                      if self.path else None)
+
+    def _reloaded(self, key: str | None) -> None:
+        if key and not self.env_key:
+            LOGGER.warning("OpenWeather API key reloaded from %s (…%s); no restart needed", self.path, key[-4:])
+
+    def get(self) -> str:
+        if self.env_key:
+            return self.env_key
+        return (self._file.get() if self._file is not None else None) or ""
+
+    @property
+    def source(self) -> str:
+        return "OPENWEATHER_API_KEY" if self.env_key else str(self.path)
+
+    def set(self, key: str) -> None:
+        key = key.strip()
+        if not key or len(key) > 128 or not key.isalnum():
+            raise ValueError("an OpenWeather API key is 1-128 letters and digits")
+        if self.env_key:
+            raise ValueError("OPENWEATHER_API_KEY is set in the environment and wins over the file")
+        if self.path is None:
+            raise ValueError("no API key file configured")
+        write_atomic(self.path, key + "\n", mode=0o600)
+        self.get()
+
+
 class OpenWeatherClient:
-    def __init__(self, api_key: str, url: str = DEFAULT_URL, timeout: float = 3.0) -> None:
-        if not api_key:
-            raise ValueError("an OpenWeather API key is required")
-        self._key, self._url, self._timeout = api_key, url, timeout
+    def __init__(self, api_key: str | ApiKeySource | Callable[[], str], url: str = DEFAULT_URL,
+                 timeout: float = 3.0) -> None:
+        if isinstance(api_key, str):
+            if not api_key:
+                raise ValueError("an OpenWeather API key is required")
+            self._key_source: Callable[[], str] = lambda: api_key
+        else:
+            self._key_source = api_key.get if isinstance(api_key, ApiKeySource) else api_key
+        self._url, self._timeout = url, timeout
 
     def fetch(self, city: str) -> Reading:
-        query = urllib.parse.urlencode({"q": city, "appid": self._key, "units": "metric"})
+        key = self._key_source()
+        if not key:
+            raise WeatherError("no OpenWeather API key (put it in the key file; it is re-read automatically)")
+        query = urllib.parse.urlencode({"q": city, "appid": key, "units": "metric"})
         try:
             with urllib.request.urlopen(f"{self._url}?{query}", timeout=self._timeout) as response:
                 data = json.loads(response.read(256 * 1024).decode("utf-8"))

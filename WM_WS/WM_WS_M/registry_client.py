@@ -5,6 +5,7 @@ import logging
 import os
 import ssl
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -14,12 +15,17 @@ from urllib.parse import quote
 
 LOGGER = logging.getLogger(__name__)
 
+REGISTRY_NOT_RESPONDING = "WM_Registry is not responding."
+
 
 class RegistryError(Exception):
     def __init__(self, message: str, status: int | None = None, error: str | None = None) -> None:
         super().__init__(message)
         self.status = status
         self.error = error
+
+
+TOKEN_FIELDS = ("token", "token_issued_at", "token_expires_at", "token_expires_epoch", "token_ttl_seconds")
 
 
 class CredentialStore:
@@ -44,6 +50,29 @@ class CredentialStore:
         if data is None or data.get("ws_id") != ws_id:
             return None
         return data["credential"]
+
+    def token(self, ws_id: str) -> str | None:
+        data = self.load()
+        if data is None or data.get("ws_id") != ws_id or not isinstance(data.get("token"), str):
+            return None
+        return data["token"]
+
+    def token_info(self, ws_id: str, now: float | None = None) -> dict[str, Any]:
+        data = self.load()
+        if data is None or data.get("ws_id") != ws_id or not isinstance(data.get("token"), str):
+            return {"state": "NONE", "issued_at": None, "expires_at": None, "ttl_seconds": None,
+                    "seconds_left": None}
+        expires = data.get("token_expires_epoch")
+        left = (float(expires) - (time.time() if now is None else now)) if isinstance(expires, (int, float)) else None
+        return {"state": "EXPIRED" if left is not None and left <= 0 else "VALID",
+                "issued_at": data.get("token_issued_at"), "expires_at": data.get("token_expires_at"),
+                "ttl_seconds": data.get("token_ttl_seconds"),
+                "seconds_left": None if left is None else max(0, round(left, 1))}
+
+    def save_token(self, body: dict[str, Any]) -> None:
+        data = self.load() or {}
+        data.update({key: body.get(key) for key in TOKEN_FIELDS})
+        self.save(data)
 
     def save(self, data: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -91,9 +120,20 @@ class RegistryClient:
     def status(self, ws_id: str) -> tuple[int, dict[str, Any]]:
         return self._call("GET", ws_id, None, {}, accept_404=True)
 
+    def new_token(self, ws_id: str, credential: str) -> tuple[int, dict[str, Any]]:
+        return self._call("POST", ws_id, None, {"Authorization": f"Bearer {credential}"}, suffix="/token")
+
+    def health(self, timeout: float = 3.0) -> bool:
+        request = urllib.request.Request(f"{self.base_url}/v1/health", method="GET")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout, context=self.ssl_context) as response:
+                return response.status == 200
+        except (urllib.error.URLError, OSError, ssl.SSLError, ValueError):
+            return False
+
     def _call(self, method: str, ws_id: str, body: dict[str, Any] | None, headers: dict[str, str],
-              *, accept_404: bool = False) -> tuple[int, dict[str, Any]]:
-        url = f"{self.base_url}/v1/stations/{quote(ws_id, safe='')}"
+              *, accept_404: bool = False, suffix: str = "") -> tuple[int, dict[str, Any]]:
+        url = f"{self.base_url}/v1/stations/{quote(ws_id, safe='')}{suffix}"
         data = None if body is None else json.dumps(body).encode("utf-8")
         request = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
@@ -107,7 +147,7 @@ class RegistryClient:
             raise RegistryError(f"WM_Registry answered {exc.code}: {error}", exc.code, error) from None
         except (urllib.error.URLError, OSError, ssl.SSLError) as exc:
             reason = getattr(exc, "reason", exc)
-            raise RegistryError(f"WM_Registry unreachable: {reason}") from None
+            raise RegistryError(f"{REGISTRY_NOT_RESPONDING} ({reason})") from None
 
 
 def _json(raw: bytes) -> dict[str, Any]:

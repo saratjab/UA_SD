@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from common.reloadable import write_atomic
+
 import os
-import tempfile
 import threading
 from pathlib import Path
 
@@ -96,9 +97,5 @@ class CityList:
         raise KeyError(f"{city} is not in the list")
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".cities-", suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(HEADER + "".join(f"{c}\n" for c in self._cities))
-        os.replace(tmp, self.path)
+        write_atomic(self.path, HEADER + "".join(f"{c}\n" for c in self._cities), mode=0o644)
         self._mtime = self.path.stat().st_mtime_ns

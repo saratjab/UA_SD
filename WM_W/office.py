@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
+from common import messages
 from common.event_panel import feed
 
 from .api_client import ApiCentralClient, CentralRejected, CentralUnavailable
@@ -26,6 +27,7 @@ class CityState:
     reading: Reading | None = None
     error: str | None = None
     checked_at: str | None = None
+    observed_at: str | None = None   
     alert_in_central: bool = False
 
     def as_dict(self) -> dict[str, Any]:
@@ -33,6 +35,7 @@ class CityState:
         return {"city": self.city, "temperature_c": r.temperature_c if r else None,
                 "conditions": r.conditions if r else None, "bad": r.bad if r else None,
                 "reason": r.reason if r else None, "error": self.error, "checked_at": self.checked_at,
+                "observed_at": self.observed_at, "stale": self.error is not None and r is not None,
                 "alert_in_central": self.alert_in_central}
 
 
@@ -46,10 +49,15 @@ class CentralLink:
 
 
 class WeatherOffice:
+    MAX_CALLS_PER_MINUTE = 60
+
     def __init__(self, cities: CityList, weather: OpenWeatherClient, central: ApiCentralClient,
-                 *, interval: float = 4.0, clock: Callable[[], float] = time.monotonic) -> None:
+                 *, interval: float = 4.0, clock: Callable[[], float] = time.monotonic,
+                 max_calls_per_minute: int | None = None) -> None:
         self.cities, self.weather, self.central = cities, weather, central
         self.interval = interval
+        self.max_calls_per_minute = max_calls_per_minute or self.MAX_CALLS_PER_MINUTE
+        self._stretched_for: int | None = None
         self._clock = clock
         self._lock = threading.RLock()
         self._states: dict[str, CityState] = {}
@@ -58,6 +66,8 @@ class WeatherOffice:
         self.last_cycle: str | None = None
         self.cycles = 0
         self._wake = threading.Event()
+        self.openweather_ok: bool | None = None
+        self.openweather_error: str | None = None
 
     def tick(self) -> None:
         if self.cities.reload_if_changed():
@@ -71,6 +81,7 @@ class WeatherOffice:
             self.last_cycle = _now()
 
     def _check_weather(self, names: list[str]) -> None:
+        failures: list[str] = []
         with self._lock:
             for key in [k for k in self._states if k not in {location_key(n) for n in names}]:
                 del self._states[key]
@@ -88,17 +99,44 @@ class WeatherOffice:
                         LOGGER.warning("%s: %s (keeping the last known state)", city, exc)
                         feed().record("IN", "OpenWeather", "WEATHER_ERROR", detail=f"{city}: {exc}")
                     state.error, state.checked_at = str(exc), _now()
+                failures.append(str(exc))
                 continue
             with self._lock:
                 state.reading, state.error, state.checked_at = reading, None, _now()
+                state.observed_at = state.checked_at
             if before is None or before.bad != reading.bad or before.reason != reading.reason:
                 verdict = f"BAD WEATHER ({reading.reason})" if reading.bad else "good weather"
                 LOGGER.info("%s: %s °C, %s -> %s", city, _fmt(reading.temperature_c), reading.conditions, verdict)
                 feed().record("IN", "OpenWeather", "WEATHER_BAD" if reading.bad else "WEATHER_GOOD",
                               detail=f"{city}: {_fmt(reading.temperature_c)} °C, {reading.conditions}")
 
+        if names:
+            self._note_openweather(len(failures) < len(names), failures[0] if failures else None)
+
+    def _note_openweather(self, ok: bool, error: str | None) -> None:
+        with self._lock:
+            before, self.openweather_ok, self.openweather_error = self.openweather_ok, ok, None if ok else error
+        if ok and before is False:
+            LOGGER.warning("%s", messages.WEATHER_RESTORED)
+            feed().record("IN", "OpenWeather", "OPENWEATHER_RESTORED", detail=messages.WEATHER_RESTORED)
+        elif not ok and before is not False:
+            LOGGER.error("%s (%s); the last known weather and any active alerts are kept", messages.WEATHER_UNAVAILABLE,
+                         error)
+            feed().record("IN", "OpenWeather", "OPENWEATHER_UNAVAILABLE",
+                          detail=f"{messages.WEATHER_UNAVAILABLE} ({error})")
+
     def _sync_central(self, names: list[str]) -> None:
         try:
+            with self._lock:
+                status = {"openweather": "unknown" if self.openweather_ok is None
+                          else "ok" if self.openweather_ok else "down",
+                          "error": self.openweather_error, "cities": len(names),
+                          "interval_seconds": round(self.cycle_seconds(), 1)}
+            try:
+                self.central.put_status(status)  
+            except CentralRejected as exc:
+                if exc.status != 404: 
+                    raise
             view = self.central.weather()
             active = {location_key(a.get("location")): a for a in view.get("alerts") or [] if isinstance(a, dict)}
             watched = {location_key(n) for n in names}
@@ -110,7 +148,8 @@ class WeatherOffice:
                 reading = state.reading
                 self.central.put_reading(state.city, {"temperature_c": reading.temperature_c,
                                                       "conditions": reading.conditions, "bad": reading.bad,
-                                                      "reason": reading.reason})
+                                                      "reason": reading.reason,
+                                                      "observed_at": state.observed_at})
                 self._readings_in_central.add(key)
                 current = active.get(key)
                 if reading.bad and (current is None or current.get("reason") != reading.reason):
@@ -171,6 +210,19 @@ class WeatherOffice:
             LOGGER.warning("%s", message)
             feed().record("OUT", "API_Central", "API_CENTRAL_UNREACHABLE", detail=message)
 
+    def cycle_seconds(self) -> float:
+        count = len(self.cities.names())
+        needed = count * 60.0 / self.max_calls_per_minute
+        if needed > self.interval:
+            if self._stretched_for != count:
+                self._stretched_for = count
+                LOGGER.warning("%d cities every %g s would be %.0f OpenWeather calls/min (limit %d): checking every "
+                               "%.1f s instead. Remove cities to check more often.", count, self.interval,
+                               count * 60.0 / self.interval, self.max_calls_per_minute, needed)
+            return needed
+        self._stretched_for = None
+        return self.interval
+
     def run(self, stop: threading.Event) -> None:
         while not stop.is_set():
             started = self._clock()
@@ -179,7 +231,7 @@ class WeatherOffice:
             except Exception:
                 LOGGER.exception("WM_W cycle failed; continuing")
             self._wake.clear()
-            remaining = max(0.0, self.interval - (self._clock() - started))
+            remaining = max(0.0, self.cycle_seconds() - (self._clock() - started))
             if self._wake.wait(remaining):
                 continue
             if stop.is_set():
@@ -196,7 +248,11 @@ class WeatherOffice:
                 state = self._states.get(location_key(city))
                 rows.append(state.as_dict() if state else CityState(city).as_dict())
             return {"cities": rows, "cities_file": str(self.cities.path), "file_problems": list(self.cities.problems),
-                    "interval_seconds": self.interval, "last_cycle": self.last_cycle, "cycles": self.cycles,
+                    "interval_seconds": round(self.cycle_seconds(), 1), "last_cycle": self.last_cycle,
+                    "cycles": self.cycles,
+                    "openweather": {"ok": self.openweather_ok, "error": self.openweather_error,
+                                    "message": (messages.WEATHER_UNAVAILABLE if self.openweather_ok is False
+                                                else None)},
                     "central": {"reachable": self.link.reachable, "message": self.link.message,
                                 "since": self.link.since, "last_ok": self.link.last_ok,
                                 "alerts": dict(self.link.stations)}}

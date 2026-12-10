@@ -47,6 +47,9 @@ class ApiCentralClient:
     def put_reading(self, location: str, reading: dict[str, Any]) -> dict[str, Any]:
         return self._call("PUT", f"weather/readings/{_seg(location)}", reading)
 
+    def put_status(self, status: dict[str, Any]) -> dict[str, Any]:
+        return self._call("PUT", "weather/status", status)
+
     def forget_reading(self, location: str) -> None:
         self._call("DELETE", f"weather/readings/{_seg(location)}")
 
