@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 import hmac
 import os
 import re
@@ -13,6 +14,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
+
+LOGGER = logging.getLogger("wm.security")
 
 DEFAULT_PBKDF2_ITERATIONS = 200_000
 MIN_PBKDF2_ITERATIONS = 1_000
@@ -61,6 +64,10 @@ def clean_location(value: object) -> str | None:
 
 
 def new_credential() -> str:
+    return secrets.token_urlsafe(CREDENTIAL_BYTES)
+
+
+def new_auth_token() -> str:
     return secrets.token_urlsafe(CREDENTIAL_BYTES)
 
 
@@ -212,6 +219,70 @@ def server_tls_context(settings: TLSSettings) -> ssl.SSLContext | None:
                 handle.write(content if content.endswith("\n") else content + "\n")
         context.load_cert_chain(cert_path, key_path)
     return context
+
+
+class ReloadingServerContext:
+
+    CHECK_INTERVAL = 1.0
+
+    def __init__(self, settings: TLSSettings, context: ssl.SSLContext,
+                 on_reload: Callable[[str], None] | None = None) -> None:
+        self._settings = settings
+        self._context = context
+        self._on_reload = on_reload
+        self._lock = threading.Lock()
+        self._stamp = self._file_stamp()
+        self._last_check = time.monotonic()
+        self.reloads = 0
+
+    def _file_stamp(self) -> tuple[int, int] | None:
+        if not (self._settings.cert_location and self._settings.key_location):
+            return None
+        try:
+            return (os.stat(self._settings.cert_location).st_mtime_ns,
+                    os.stat(self._settings.key_location).st_mtime_ns)
+        except OSError:
+            return None
+
+    def current(self) -> ssl.SSLContext:
+        if self._stamp is None and not self._settings.cert_location:
+            return self._context
+        now = time.monotonic()
+        with self._lock:
+            if now - self._last_check < self.CHECK_INTERVAL:
+                return self._context
+            self._last_check = now
+            stamp = self._file_stamp()
+            if stamp is None or stamp == self._stamp:
+                return self._context
+            self._stamp = stamp
+            try:
+                context = server_tls_context(self._settings)
+            except (ssl.SSLError, OSError, ValueError) as exc:
+                LOGGER.error("TLS certificate/key changed but could not be loaded (%s); keeping the previous one", exc)
+                return self._context
+            assert context is not None
+            self._context = context
+            self.reloads += 1
+        LOGGER.warning("TLS certificate/key reloaded from %s (no restart needed)", self._settings.cert_location)
+        if self._on_reload is not None:
+            try:
+                self._on_reload(self._settings.cert_location)
+            except Exception:
+                LOGGER.exception("TLS reload callback failed")
+        return self._context
+
+    def wrap_socket(self, *args, **kwargs):  
+        return self.current().wrap_socket(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self.current(), name)
+
+
+def reloading_server_tls_context(settings: TLSSettings,
+                                 on_reload: Callable[[str], None] | None = None) -> ReloadingServerContext | None:
+    context = server_tls_context(settings)
+    return None if context is None else ReloadingServerContext(settings, context, on_reload)
 
 
 def client_tls_context(settings: TLSSettings) -> ssl.SSLContext | None:

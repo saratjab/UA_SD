@@ -20,3 +20,7 @@ venv/
 *.sqlite3-wal
 *.sqlite3-shm
 .claude/settings.local.json
+secrets.zip
+*.key
+.env
+wm_ws_state/

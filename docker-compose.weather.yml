@@ -1,0 +1,33 @@
+name: watermanagement-weather
+
+services:
+  weather:
+    image: watermanagement-app:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: wm-weather
+    init: true
+    restart: unless-stopped
+    stdin_open: true
+    tty: true
+    command: [python, -m, WM_W.WM_W, --panel-host, 0.0.0.0, --panel-port, "7100"]
+    environment:
+      API_CENTRAL_URL: "${API_CENTRAL_URL:?Set API_CENTRAL_URL (https://<central-domain>) in .env.railway}"
+      WEATHER_API_TOKEN: "${WEATHER_API_TOKEN:?Set WEATHER_API_TOKEN in .env.railway}"
+      OPENWEATHER_API_KEY_FILE: /app/secrets/openweather.key
+      WM_W_CITIES_FILE: /app/config/wm_w_cities.txt
+      WM_W_INTERVAL: "${WM_W_INTERVAL:-4}"
+    volumes:
+      - type: bind
+        source: ./config/wm_w_cities.txt
+        target: /app/config/wm_w_cities.txt
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${OPENWEATHER_KEY_FILE:-./secrets/openweather.key}"
+        target: /app/secrets/openweather.key
+        bind:
+          create_host_path: false
+    ports:
+      - "127.0.0.1:${WEATHER_PANEL_PORT:-7301}:7100"

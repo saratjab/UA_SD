@@ -19,6 +19,8 @@ COPY WM_WS/ ./WM_WS/
 COPY WM_FO/ ./WM_FO/
 COPY WM_W/ ./WM_W/
 
+COPY --chown=app:app config/ ./config/
+
 USER app
 
 CMD ["python", "-m", "WM_Central.WM_Central"]

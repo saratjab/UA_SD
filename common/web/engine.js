@@ -18,7 +18,9 @@
 
     const banners = [];
     if (!monitorUp) banners.push(banner("bad", "Faulty — Monitor disconnected", "No health-check session with WM_WS_M. Irrigation is stopped and new starts are refused until the Monitor accepts this Engine again."));
-    else if (!s.central.reachable) banners.push(banner("bad", "Unable to connect to WM_Central", "WM_WS_M lost its connection to WM_Central" + (s.central.down_since ? " at " + WM.time(s.central.down_since) : "") + ": an irrigation in progress runs to its end, and new starts are refused until the Monitor reports Central is back."));
+    if (s.unintelligible) banners.push(banner("bad", s.unintelligible, "The station key here and at WM_Central do not match" + (s.key && s.key.changed_here ? " (it was changed at this Engine: press \"Restore key\")" : "") + ". Messages are kept and processed once the keys match again."));
+    else if (s.key && s.key.changed_here) banners.push(banner("warn", "Key changed at this Engine only", "Press \"Restore key\" to put the agreed key back."));
+    if (monitorUp && !s.central.reachable) banners.push(banner("bad", "Unable to connect to WM_Central.", "WM_WS_M lost its connection to WM_Central" + (s.central.down_since ? " at " + WM.time(s.central.down_since) : "") + ": an irrigation in progress runs to its end, and new starts are refused until the Monitor reports Central is back."));
     if (s.failed) banners.push(banner("warn", "Simulated failure active", "The Engine answers KO to health checks. Central shows this station as faulted until you clear the failure."));
     if (s.blocked) banners.push(banner("warn", "Blocked by Central", "Central blocked this station. It will not water until Central activates it."));
     if (s.weather_hold) banners.push(banner("warn", "Out of service — weather alert (WM_W)", "WM_W reported bad weather here (" + s.weather_hold + "). An irrigation in progress ends normally; new starts are refused until the alert is cancelled."));
@@ -66,6 +68,8 @@
     $("#btn-stop").disabled = !watering && !irr && !local.pending_request;
     $("#btn-fail").disabled = s.failed;
     $("#btn-clear").disabled = !s.failed;
+    $("#btn-key").disabled = !(s.key && s.key.version);
+    $("#btn-key").textContent = s.key && s.key.changed_here ? "Restore key" : "Change key here";
     $("#local-hint").textContent = local.pending_request
       ? "Manual request " + WM.shortId(local.pending_request) + " sent to WM_Central" +
         (local.pending_since ? " at " + WM.time(local.pending_since) : "") +
@@ -106,6 +110,7 @@
     if (await WM.confirm({ title: "Simulate an Engine failure?", message: "Any irrigation stops; the Monitor reports the fault to Central.", confirmText: "Simulate failure", danger: true })) act("api/failure", { active: true }, button);
   });
   $("#btn-clear").addEventListener("click", (e) => act("api/failure", { active: false }, e.currentTarget));
+  $("#btn-key").addEventListener("click", (e) => act("api/key/toggle", {}, e.currentTarget));
 
   WM.stream({
     path: WM.config.streamPath || "stream",

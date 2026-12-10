@@ -56,7 +56,8 @@
         return;
       }
       $("#register-token").value = "";
-      WM.toast("Station registered", "ok", result.authenticated ? "Authenticated with WM_Central" : "Registered, but WM_Central has not accepted the session yet; it keeps retrying.");
+      WM.toast("Station registered", "ok", result.authenticated ? "Authenticated with WM_Central"
+        : (result.message || "WM_Registry issued a token. Press \"Authenticate with Central\" to use it."));
     } catch (error) {
       $("#register-error").textContent = describeError(error.message);
     } finally {
@@ -69,7 +70,8 @@
     const text = String(error || "");
     if (text === "enrollment token required") return "Enter the enrollment token.";
     if (text === "wrong enrollment token") return "Wrong enrollment token.";
-    if (text.startsWith("WM_Registry unreachable")) return "WM_Registry is unreachable. Check REGISTRY_URL and the CA certificate. (" + text + ")";
+    if (text.startsWith("WM_Registry is not responding")) return text;
+    if (text.startsWith("WM_Registry unreachable")) return "WM_Registry is not responding. (" + text + ")";
     if (text === "component unreachable") return "This Monitor is not responding.";
     return text.charAt(0).toUpperCase() + text.slice(1) + ".";
   }
@@ -89,9 +91,13 @@
     const central = s.central.connected;
 
     const banners = [];
-    if (central === false && reg.last_auth_failure === "keys_revoked") banners.push(banner("bad", "WM_Central restored (revoked) this station's keys", "The station is offline. Press \"Re-authenticate with Central\" to receive a new encryption key."));
+    if (reg.unintelligible) banners.push(banner("bad", reg.unintelligible, "The station key at WM_Central and at this station do not match, so Kafka messages cannot be decrypted. They are kept and processed once the keys match again (restore the key, or press \"Authenticate with Central\" to hand the agreed key to the Engine)."));
+    if (reg.registry && reg.registry.reachable === false) banners.push(banner("warn", "WM_Registry is not responding.", "Registration, location changes and new tokens are unavailable; watering continues. Checking every 5 s."));
+    if (central === false && ["token_expired", "no_token"].includes(reg.last_auth_failure)) banners.push(banner("bad", reg.last_auth_failure === "token_expired" ? "WM_Central denied: the token has expired" : "WM_Central denied: no token", "Press \"Get new token\" (WM_Registry issues a new short-lived token), then \"Authenticate with Central\"."));
+    else if (central === false && reg.waiting_for && !reg.last_auth_failure) banners.push(banner("info", "Registered: waiting for authentication", reg.waiting_for));
+    else if (central === false && reg.last_auth_failure === "keys_revoked") banners.push(banner("bad", "WM_Central restored (revoked) this station's keys", "The station is offline. Press \"Re-authenticate with Central\" to receive a new encryption key."));
     else if (central === false && ["bad_proof", "not_registered"].includes(reg.last_auth_failure)) banners.push(banner("bad", "WM_Central rejected this station's credential", "Reason: " + WM.reason(reg.last_auth_failure) + ". Unregister and register the station again."));
-    else if (central === false) banners.push(banner("bad", "Unable to connect to WM_Central", "Lost" + (s.central.down_since ? " at " + WM.time(s.central.down_since) : "") + "; retrying every second. A running irrigation continues until it ends; new waterings are refused until Central is back."));
+    else if (central === false) banners.push(banner("bad", "Unable to connect to WM_Central.", "Lost" + (s.central.down_since ? " at " + WM.time(s.central.down_since) : "") + "; retrying every second. A running irrigation continues until it ends; new waterings are refused until Central is back."));
     if (!engineUp) banners.push(banner("warn", "Engine not connected", "Waiting for WM_WS_E to connect on port " + s.engine_port + ". Central sees the station as faulted until an Engine is supervised."));
     else if (last && !last.ok) banners.push(banner("bad", "Engine reported a fault", (last.fault ? WM.reason(last.fault) + ": " : "") + (last.detail || "health check failed")));
     replace($("#banners"), banners);
@@ -137,10 +143,26 @@
       ["Location", s.location || "—"],
       ["Registered at", reg.registered_at ? new Date(reg.registered_at).toLocaleString() : "—"],
       ["WM_Registry", reg.registry_url || "not configured", "mono"],
+      ["Auth token", tokenText(reg.token), "mono token-left"],
+      ["Token renewal", reg.auto_renew_token ? "automatic reconnects ask WM_Registry for a new token" : "manual only (Get new token)"],
+      ["WM_Registry status", reg.registry && reg.registry.reachable === false ? "not responding" : "responding"],
       ["Credential file", reg.credential_file || "—", "mono"],
     ]);
+    lastToken = reg.token || null;
     if (!locationEdited) $("#location-input").value = s.location || "";
   }
+
+  let lastToken = null;
+  function tokenText(token) {
+    if (!token || token.state === "NONE" || !token.expires_at) return "none (press Get new token)";
+    const left = Math.max(0, (Date.parse(token.expires_at) - Date.now()) / 1000);
+    if (left <= 0) return "EXPIRED at " + WM.time(token.expires_at) + " (TTL " + token.ttl_seconds + " s)";
+    return "valid " + Math.ceil(left) + " s more (TTL " + token.ttl_seconds + " s, until " + WM.time(token.expires_at) + ")";
+  }
+  setInterval(() => {   
+    const cell = document.querySelector("#registry-kv .token-left");
+    if (cell && lastToken) cell.textContent = tokenText(lastToken);
+  }, 1000);
 
   function render(s) {
     const reg = s.registration || {};
@@ -184,7 +206,7 @@
     try {
       const result = await WM.api(path, { method: "POST", body: {} });
       if (result && result.ok === false) WM.toast("Not done", "bad", describeError(result.error));
-      else WM.toast(okText, "ok");
+      else WM.toast(okText, "ok", result && result.message);
     } catch (error) {
       WM.toast("Request failed", "bad", describeError(error.message));
     } finally {
@@ -192,6 +214,7 @@
     }
   }
   $("#central-authenticate").addEventListener("click", (e) => action(e.currentTarget, "api/central/authenticate", "Authenticated with WM_Central"));
+  $("#registry-token").addEventListener("click", (e) => action(e.currentTarget, "api/registry/token", "New token from WM_Registry"));
   $("#registry-unregister").addEventListener("click", async (e) => {
     const button = e.currentTarget;
     const yes = await WM.confirm({ title: "Unregister " + wsId + "?", message: "The credential and encryption key are deleted, WM_Central drops the station at once (a running irrigation ends), and this page goes back to the registration form.", confirmText: "Unregister", danger: true });

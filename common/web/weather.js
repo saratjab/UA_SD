@@ -32,8 +32,14 @@
     const banners = [];
     if (central.reachable === false) {
       banners.push(el("div", { class: "banner bad" }, el("div", {},
-        el("div", { class: "title", text: "API_Central unreachable" }),
+        el("div", { class: "title", text: "Unable to connect to API_Central." }),
         el("div", { class: "body", text: central.message + (central.since ? " (since " + WM.time(central.since) + ")" : "") }))));
+    }
+    const ow = s.openweather || {};
+    if (ow.ok === false) {
+      banners.push(el("div", { class: "banner bad" }, el("div", {},
+        el("div", { class: "title", text: ow.message || "Unable to access the weather. Connection to OpenWeather not available." }),
+        el("div", { class: "body", text: (ow.error || "") + " — the last known weather and any active alerts are kept; retrying every cycle." }))));
     }
     (s.file_problems || []).forEach((p) => banners.push(el("div", { class: "banner warn" }, el("div", {},
       el("div", { class: "title", text: "Cities file: line skipped" }), el("div", { class: "body", text: p })))));

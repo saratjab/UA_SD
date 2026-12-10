@@ -37,6 +37,8 @@ services:
       WM_REQUIRE_TLS: "true"
       WM_CA_LOCATION: /run/secrets/wm-pki/ca.crt
       REGISTRY_ENROLLMENT_TOKEN: "${REGISTRY_ENROLLMENT_TOKEN:?Set REGISTRY_ENROLLMENT_TOKEN in .env.railway}"
+      WS_AUTO_REGISTER: "${WS_AUTO_REGISTER:-false}"
+      WS_AUTO_RENEW_TOKEN: "${WS_AUTO_RENEW_TOKEN:-true}"
     volumes:
       - type: bind
         source: "${WM_CA_CERT_PATH:?Set WM_CA_CERT_PATH (the ca.crt from scripts/gen_certs.sh) in .env.railway}"
