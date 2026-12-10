@@ -48,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
         ws_id=config.ws_id,
         location=config.location,
         ssl_context=tls_context,
-        credential_provider=lambda: credential_store.credential(config.ws_id),
+        credential_provider=lambda: credential_store.token(config.ws_id),
     )
     engine_server = EngineServer(
         host=config.engine_host,
@@ -73,6 +73,7 @@ def main(argv: list[str] | None = None) -> int:
                              ("POST", "/api/registry/location"): lambda request: monitor.update_location(
                                  _text(request, "location")),
                              ("POST", "/api/registry/unregister"): lambda _request: monitor.registry_unregister(),
+                             ("POST", "/api/registry/token"): lambda _request: monitor.get_new_token(),
                              ("POST", "/api/central/authenticate"): lambda _request: monitor.authenticate_now()},
                             monitor.status)
     start_menu(monitor)

@@ -23,7 +23,16 @@ class MonitorConfig:
     registry_url: str = ""
     credential_file: str = ""
     enrollment_token: str | None = None
+    auto_renew_token: bool = True
+    auto_register: bool = False
     tls: TLSSettings = field(default_factory=lambda: TLSSettings(require=False))
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = (os.environ.get(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -72,6 +81,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--credential-file", default=os.environ.get("WS_CREDENTIAL_FILE", ""),
                         help="Where the WM_Registry credential is kept (default: $WS_CREDENTIAL_FILE or "
                              "./wm_ws_state/<ws-id>.cred.json)")
+    parser.add_argument("--auto-renew-token", action=argparse.BooleanOptionalAction,
+                        default=_env_bool("WS_AUTO_RENEW_TOKEN", True),
+                        help="On automatic reconnections (after a Central outage or a restart), ask WM_Registry "
+                             "for a fresh token when the held one expired. A manual Authenticate never renews it. "
+                             "(default: $WS_AUTO_RENEW_TOKEN or true)")
+    parser.add_argument("--auto-register", action=argparse.BooleanOptionalAction,
+                        default=_env_bool("WS_AUTO_REGISTER", False),
+                        help="Register in WM_Registry at start-up without interaction when "
+                             "REGISTRY_ENROLLMENT_TOKEN and --location are set (default: $WS_AUTO_REGISTER or false)")
     parser.add_argument("--ca-cert", default=None,
                         help="CA certificate that signed Central/Registry (overrides $WM_CA_LOCATION)")
     return parser
@@ -108,5 +126,7 @@ def parse_args(argv: list[str] | None = None) -> MonitorConfig:
         registry_url=args.registry_url,
         credential_file=credential_file,
         enrollment_token=os.environ.get("REGISTRY_ENROLLMENT_TOKEN") or None,
+        auto_renew_token=args.auto_renew_token,
+        auto_register=args.auto_register,
         tls=tls,
     )

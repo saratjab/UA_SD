@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from common import messages
+
 import logging
 import threading
 import time
@@ -89,6 +91,10 @@ class StationControls:
         if not self.local_enabled:
             raise ControlRefused("Local menu is not configured.")
         self._resolve_local()
+        if not self.engine.monitor_available:
+            raise ControlRefused("Faulty: WM_WS_M (Monitor) disconnected. No watering is accepted, not even manually.")
+        if not self.engine.central_reachable:
+            raise ControlRefused(f"{messages.CENTRAL_UNREACHABLE} New irrigations are refused until it is back.")
         with self._lock:
             if self._local_request is not None:
                 raise ControlRefused("A manual request is already waiting for WM_Central.")
@@ -153,6 +159,12 @@ class StationControls:
                         "down_since": getattr(engine, "central_down_since", None),
                         "outages": engine.outages_snapshot() if hasattr(engine, "outages_snapshot") else []},
             "kafka": {"connected": self.kafka_service is not None},
+            "key": {"version": engine.keyring.version,
+                    "changed_here": bool(getattr(engine.key_store, "tampered", False)),
+                    "file": str(engine.key_store.path) if getattr(engine, "key_store", None) is not None else None},
+            "unintelligible": (messages.UNINTELLIGIBLE_WITH_CENTRAL
+                               if getattr(engine, "crypto_error", None) or getattr(engine, "central_crypto_error", None)
+                               else None),
             "local_menu": {"enabled": self.local_enabled,
                            "pending_request": pending,
                            "pending_since": self._local_sent_wall if pending else None},
@@ -189,7 +201,12 @@ class StationControls:
             ("POST", "/api/failure"): failure,
             ("POST", "/api/irrigation/start"): start,
             ("POST", "/api/irrigation/stop"): guarded(self.stop),
+            ("POST", "/api/key/toggle"): guarded(self.toggle_key),
         }
+
+    def toggle_key(self) -> str:
+        from .WM_WS_E import toggle_key
+        return toggle_key(self.engine)
 
 
 def _utc_now() -> str:

@@ -10,10 +10,11 @@ LOGGER = logging.getLogger("wm_ws_m.menu")
 
 MENU = (
     "WM_WS_M registration menu:\n"
-    "  1. Register with WM_Registry (or update location)\n"
+    "  1. Register with WM_Registry (or update location) - returns a short-lived token\n"
     "  2. Unregister from WM_Registry\n"
-    "  3. Authenticate with WM_Central now\n"
-    "  4. Show registration status\n"
+    "  3. Authenticate with WM_Central now (uses the current token)\n"
+    "  4. Show registration and token status\n"
+    "  5. Get a new token from WM_Registry\n"
     "  0. Close menu"
 )
 
@@ -35,7 +36,8 @@ def execute_choice(choice: str, monitor: Any, input_fn: Callable[[str], str] | N
         "1": lambda: _register_from_terminal(monitor, input_fn),
         "2": monitor.registry_unregister,
         "3": monitor.authenticate_now,
-        "4": monitor.registration_status,
+        "4": lambda: _status_summary(monitor),
+        "5": monitor.get_new_token,
     }
     choice = choice.strip()
     if choice == "0":
@@ -47,8 +49,29 @@ def execute_choice(choice: str, monitor: Any, input_fn: Callable[[str], str] | N
         LOGGER.info(MENU)
         return True
     result = action()
-    LOGGER.info("Result: %s", {k: v for k, v in result.items() if k != "credential"})
+    LOGGER.info("Result: %s", {k: v for k, v in result.items() if k not in {"credential", "token_value"}})
     return True
+
+
+def _status_summary(monitor: Any) -> dict[str, Any]:
+    status = monitor.registration_status()
+    token = status.get("token") or {}
+    if token.get("state") == "VALID":
+        LOGGER.info("Token: VALID, %s s left (expires %s, TTL %s s)", token.get("seconds_left"),
+                    token.get("expires_at"), token.get("ttl_seconds"))
+    elif token.get("state") == "EXPIRED":
+        LOGGER.info("Token: EXPIRED at %s (TTL %s s) - option 5 gets a new one", token.get("expires_at"),
+                    token.get("ttl_seconds"))
+    else:
+        LOGGER.info("Token: none - register first (option 1)")
+    if status.get("waiting_for"):
+        LOGGER.info("Next step: %s", status["waiting_for"])
+    if status.get("unintelligible"):
+        LOGGER.error("%s", status["unintelligible"])
+    registry = status.get("registry") or {}
+    if registry.get("reachable") is False:
+        LOGGER.error("WM_Registry is not responding.")
+    return status
 
 
 def menu_loop(monitor: Any, input_fn: Callable[[str], str] = input) -> None:

@@ -54,7 +54,10 @@ class EngineKafkaService:
             CREATE TABLE IF NOT EXISTS engine_outbox (message_id TEXT PRIMARY KEY, message_json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS engine_requests (request_id TEXT PRIMARY KEY, status TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS engine_weather (ws_id TEXT PRIMARY KEY, reason TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS engine_rejected (id INTEGER PRIMARY KEY AUTOINCREMENT, raw BLOB NOT NULL, reason TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS engine_sent_mismatched (message_id TEXT PRIMARY KEY, message_json TEXT NOT NULL);
         """)
+        self._key_seen: Any = None
         active_columns = {row[1] for row in self._store.execute("PRAGMA table_info(engine_active)")}
         if "target_volume" not in active_columns:
             self._store.execute("ALTER TABLE engine_active ADD COLUMN target_volume REAL")
@@ -97,7 +100,7 @@ class EngineKafkaService:
         if is_sealed(outer) and outer.get("ws_id") != self.engine.config.ws_id:
             return None 
         try:
-            return cipher.open_bytes(WS_COMMANDS, outer)
+            message = cipher.open_bytes(WS_COMMANDS, outer)
         except UndecryptableMessage as exc:
             have = self.engine.keyring.version
             if exc.reason == "unknown_key" and (have is None or (exc.key_version or 0) > have):
@@ -105,8 +108,78 @@ class EngineKafkaService:
                             exc.key_version, f"v{have}" if have else "no key")
                 raise _KeyNotYetAvailable() from exc
             LOGGER.warning("SECURITY: rejected command: %s", exc)
-            feed().record("IN", "WM_Central", "MESSAGE_REJECTED", ws_id=exc.ws_id, detail=exc.reason)
+            feed().record("IN", "WM_Central", "MESSAGE_REJECTED", ws_id=exc.ws_id,
+                          detail=f"{exc.reason}; kept to replay once the keys match")
+            if exc.reason in {"bad_ciphertext", "unknown_key"}:
+                with self._lock:
+                    self._store.execute("INSERT INTO engine_rejected (raw, reason) VALUES (?, ?)",
+                                        (raw if isinstance(raw, bytes) else str(raw).encode(), exc.reason))
+                    self._store.execute("DELETE FROM engine_rejected WHERE id NOT IN "
+                                        "(SELECT id FROM engine_rejected ORDER BY id DESC LIMIT 200)")
+                self.engine.set_crypto_error(exc.reason)
             return None
+        if is_sealed(outer):
+            self.engine.set_crypto_error(None)
+        return message
+
+
+    def key_changed(self) -> None:
+        store = getattr(self.engine, "key_store", None)
+        if store is not None and not store.tampered:
+            self._resend_mismatched()
+        self.replay_rejected()
+
+    def replay_rejected(self) -> int:
+        cipher = getattr(self.publisher, "cipher", None)
+        if cipher is None:
+            return 0
+        with self._lock:
+            rows = self._store.execute("SELECT id, raw FROM engine_rejected ORDER BY id").fetchall()
+        replayed = 0
+        for row_id, raw in rows:
+            try:
+                message = cipher.open_bytes(WS_COMMANDS, bytes(raw))
+            except UndecryptableMessage:
+                continue
+            except MessageValidationError:
+                message = None
+            with self._lock:
+                self._store.execute("DELETE FROM engine_rejected WHERE id=?", (row_id,))
+            if message is None:
+                continue
+            replayed += 1
+            self.engine.set_crypto_error(None)
+            try:
+                self.handle_command(message)  
+            except (MessageValidationError, KeyError, ValueError) as exc:
+                LOGGER.warning("Replayed command discarded: %s", exc)
+        if replayed:
+            LOGGER.warning("%d command(s) from WM_Central kept during the key mismatch were decrypted and "
+                           "processed (none lost)", replayed)
+        return replayed
+
+    def _resend_mismatched(self) -> int:
+        with self._lock:
+            rows = self._store.execute("SELECT message_id, message_json FROM engine_sent_mismatched").fetchall()
+            for message_id, raw in rows:
+                self._store.execute("INSERT OR IGNORE INTO engine_outbox VALUES (?, ?)", (message_id, raw))
+            self._store.execute("DELETE FROM engine_sent_mismatched")
+        if rows:
+            LOGGER.warning("Key matches WM_Central again: re-sending %d event(s) that were sealed with the "
+                           "wrong key", len(rows))
+            self.flush_outbox()
+        return len(rows)
+
+    def _watch_key(self) -> None:
+        store = getattr(self.engine, "key_store", None)
+        if store is not None:
+            store.poll()
+        current = self.engine.keyring._key
+        if current != self._key_seen:
+            first = self._key_seen is None and current is not None
+            self._key_seen = current
+            if not first or self._store.execute("SELECT 1 FROM engine_rejected LIMIT 1").fetchone():
+                self.key_changed()
 
     def handle_command(self, message: dict[str, Any]) -> None:
         LOGGER.info(
@@ -340,6 +413,9 @@ class EngineKafkaService:
                     break
                 self._waiting_for_key = False
                 message = json.loads(raw)
+                store = getattr(self.engine, "key_store", None)
+                if store is not None and store.tampered:
+                    self._store.execute("INSERT OR IGNORE INTO engine_sent_mismatched VALUES (?, ?)", (message_id, raw))
                 self._record_out(message)
                 if message.get("event_type") == "IRRIGATION_COMPLETED":
                     self._store.execute("UPDATE engine_requests SET status='COMPLETED' WHERE request_id=?", (message.get("request_id"),))
@@ -372,6 +448,10 @@ class EngineKafkaService:
 
     def _retry_loop(self) -> None:
         while not self._retry_stop.is_set():
+            try:
+                self._watch_key()
+            except Exception:
+                LOGGER.exception("Engine key check failed")
             self.flush_outbox()
             self._retry_stop.wait(1.0)
 

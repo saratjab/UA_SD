@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from common import messages
+
 import logging
 import socket
 import threading
 import time
 from datetime import datetime, timezone
+from typing import Any
 
 from common import protocol
 from common.event_panel import feed
@@ -46,6 +49,9 @@ class WateringStationEngine:
         self.central_outages: list[dict[str, object]] = []
         self._outage_lock = threading.Lock()
         self.keyring = SingleStationKeyring(lambda: self.config.ws_id)
+        self.key_store: Any = None          
+        self.crypto_error: str | None = None 
+        self.central_crypto_error: str | None = None 
         self.monitor_socket: socket.socket | None = None
         self._monitor_ready = threading.Event()
         self._stop_event = threading.Event()
@@ -174,6 +180,7 @@ class WateringStationEngine:
 
         LOGGER.info("HEALTH_CHECK received")
         self._apply_station_key(message)
+        self._note_central_crypto(message.get("crypto_error"))
         session = message.get("central_session")
         down_since = message.get("central_down_since")
         self._apply_central_link(message.get("central_connected", True) is not False,
@@ -188,6 +195,7 @@ class WateringStationEngine:
                 "status": "KO",
                 "reason": "simulated_failure",
                 "key_version": self.keyring.version,
+                **({"crypto_error": self.crypto_error} if self.crypto_error else {}),
             }
 
         LOGGER.info("HEALTH_OK sent")
@@ -197,6 +205,7 @@ class WateringStationEngine:
             "sequence": sequence,
             "status": "OK",
             "key_version": self.keyring.version,
+            **({"crypto_error": self.crypto_error} if self.crypto_error else {}),
         }
 
     def _apply_station_key(self, message: dict[str, object]) -> None:
@@ -207,6 +216,8 @@ class WateringStationEngine:
             except ValueError as exc:
                 LOGGER.error("Invalid encryption key from the Monitor: %s", exc)
                 return
+            if self.key_store is not None:
+                self.key_store.agreed(version, b64d(key))
             LOGGER.info("Encryption key v%d received from the Monitor; Kafka messages with WM_Central "
                         "are now sealed with AES-256-GCM", version)
             feed().record("IN", "WM_WS_M", "STATION_KEY", ws_id=self.config.ws_id,
@@ -217,6 +228,34 @@ class WateringStationEngine:
             feed().record("IN", "WM_WS_M", "STATION_KEY_REVOKED", ws_id=self.config.ws_id,
                           detail=f"key v{self.keyring.version} dropped; events wait for a new key")
             self.keyring.clear()
+            if self.key_store is not None:
+                self.key_store.cleared()
+
+    def set_crypto_error(self, reason: str | None) -> None:
+        if reason == self.crypto_error:
+            return
+        self.crypto_error = reason
+        if reason:
+            LOGGER.error("%s (command from WM_Central rejected: %s)", messages.UNINTELLIGIBLE_WITH_CENTRAL, reason)
+            feed().record("IN", "WM_Central", "UNINTELLIGIBLE_MESSAGES", ws_id=self.config.ws_id,
+                          detail=f"{messages.UNINTELLIGIBLE_WITH_CENTRAL} ({reason})")
+        else:
+            LOGGER.warning("%s", messages.INTELLIGIBLE_WITH_CENTRAL)
+            feed().record("IN", "WM_Central", "MESSAGES_READABLE_AGAIN", ws_id=self.config.ws_id,
+                          detail=messages.INTELLIGIBLE_WITH_CENTRAL)
+
+    def _note_central_crypto(self, reason: object) -> None:
+        reason = reason if isinstance(reason, str) and reason else None
+        if reason == self.central_crypto_error:
+            return
+        self.central_crypto_error = reason
+        if reason:
+            LOGGER.error("%s (WM_Central cannot decrypt this station's events: %s)",
+                         messages.UNINTELLIGIBLE_WITH_CENTRAL, reason)
+            feed().record("IN", "WM_WS_M", "UNINTELLIGIBLE_MESSAGES", ws_id=self.config.ws_id,
+                          detail=f"{messages.UNINTELLIGIBLE_WITH_CENTRAL} (WM_Central: {reason})")
+        else:
+            LOGGER.warning("WM_Central reads this station's events again (keys match)")
 
     def _apply_central_link(self, connected: bool, *, session: int | None = None,
                             down_since: str | None = None) -> None:
