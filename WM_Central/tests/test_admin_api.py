@@ -92,7 +92,7 @@ class CentralAdminApiTests(DatabaseTestCase):
         code, body = self.call("GET", "/v1/stations")
         row = next(r for r in body["stations"] if r["station_id"] == "WS_001")
         self.assertEqual(row["key"]["state"], "ACTIVE")
-        self.assertEqual(set(row["key"]), {"state", "key_version", "issued_at", "revoked_at"}) 
+        self.assertEqual(set(row["key"]), {"state", "key_version", "issued_at", "revoked_at", "tampered_at_central"}) 
         code, body = self.post({"action": "restore_keys", "station_id": "WS_001"})
         self.assertEqual((code, body["results"][0]["revoked_key_version"]), (200, 1))
         self.assertEqual(self.db.station_key_info("WS_001")["state"], "REVOKED")
@@ -426,7 +426,7 @@ class CentralAdminApiTests(DatabaseTestCase):
         fake_server.stop.assert_called_once()
         fake_admin_ctor.assert_called_once_with(
             "0.0.0.0", 8080, "secret-test-token", fake_state, fake_service,
-            require_forwarded_https=True, read_token=None, weather_token=None,
+            require_forwarded_https=True, read_token=None, weather_token=None, services=mock.ANY,
         )
         fake_admin_ctor.return_value.start.assert_called_once()
         fake_admin_ctor.return_value.stop.assert_called_once()

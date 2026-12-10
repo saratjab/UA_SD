@@ -79,6 +79,17 @@ CREATE TABLE IF NOT EXISTS station_credentials (
     issued_at   TEXT    NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS station_tokens (
+    ws_id         TEXT PRIMARY KEY REFERENCES watering_stations (ws_id),
+    salt          BLOB    NOT NULL,
+    verifier      BLOB    NOT NULL,
+    iterations    INTEGER NOT NULL CHECK (iterations >= 1000),
+    issued_at     TEXT    NOT NULL,
+    expires_at    TEXT    NOT NULL,
+    expires_epoch REAL    NOT NULL,
+    ttl_seconds   REAL    NOT NULL CHECK (ttl_seconds > 0)
+);
+
 
 CREATE TABLE IF NOT EXISTS station_keys (
     ws_id       TEXT PRIMARY KEY REFERENCES watering_stations (ws_id),
@@ -120,3 +131,21 @@ CREATE TABLE IF NOT EXISTS weather_alerts (
     raised_at     TEXT NOT NULL,
     raised_by_ip  TEXT
 );
+
+CREATE TABLE IF NOT EXISTS station_key_tamper (
+    ws_id       TEXT PRIMARY KEY REFERENCES watering_stations (ws_id),
+    original    BLOB NOT NULL CHECK (length(original) = 32),
+    key_version INTEGER NOT NULL,
+    tampered_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rejected_messages (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic       TEXT NOT NULL,
+    ws_id       TEXT,
+    key_version INTEGER,
+    reason      TEXT NOT NULL,
+    raw         BLOB NOT NULL,
+    received_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_rejected_ws ON rejected_messages (ws_id);

@@ -95,7 +95,8 @@ class StationTests(DatabaseTestCase):
         self.assertTrue(self.db.is_registered("WS_001"))
 
     def test_only_a_verifier_is_stored_never_the_credential(self) -> None:
-        credential = self.enroll()
+        self.enroll()
+        credential = self.enrolled_credential
         stored = self.db.get_credential("WS_001")
         self.assertNotIn(credential.encode(), stored.verifier)
         self.assertEqual(len(stored.verifier), 32)

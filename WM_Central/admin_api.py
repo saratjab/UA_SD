@@ -69,6 +69,7 @@ class CentralAdminServer:
         require_forwarded_https: bool = False,
         read_token: str | None = None,
         weather_token: str | None = None,
+        services: Any = None,
     ) -> None:
         if not token:
             raise ValueError("CENTRAL_ADMIN_TOKEN is required to enable Central admin HTTP")
@@ -78,6 +79,7 @@ class CentralAdminServer:
         self._token = token
         self._read_token = read_token or None
         self._weather_token = weather_token or None
+        self._services = services
         self._state, self._service = state, service
         self._require_forwarded_https = require_forwarded_https
         self._stopping = threading.Event()
@@ -151,6 +153,7 @@ def _handler_type(owner: CentralAdminServer) -> type[BaseHTTPRequestHandler]:
                 "/v1/overview": lambda: _overview(owner),
                 "/v1/audit": lambda: _audit_rows(owner, query),
                 "/v1/audit/verify": lambda: owner._service.db.audit.verify(),
+                "/v1/services": lambda: owner._services.status() if owner._services is not None else {},
             }
             route = routes.get(parts.path)
             if route is None:
@@ -402,12 +405,56 @@ def _audit_rows(owner: CentralAdminServer, query: dict[str, str]) -> dict[str, A
             "counts": log.counts()}
 
 
+SYSTEM_ACTIONS = {"set_token_ttl", "service"}
+
+
+def _execute_system_command(owner: CentralAdminServer, body: dict[str, Any],
+                            actor: Actor | None) -> tuple[dict[str, Any], HTTPStatus]:
+    services = getattr(owner, "_services", None)
+    if services is None:
+        raise AdminConflict("runtime controls are not available in this Central")
+    action = body["action"]
+    if action == "set_token_ttl":
+        if set(body) != {"action", "seconds"}:
+            raise ValueError('body must be {"action": "set_token_ttl", "seconds": N}')
+        return {"token_ttl_seconds": services.set_token_ttl(body["seconds"], actor)}, HTTPStatus.OK
+    if set(body) != {"action", "name", "state"} or body.get("state") not in {"on", "off"}:
+        raise ValueError('body must be {"action": "service", "name": "api_central"|"registry", "state": "on"|"off"}')
+    return services.set_service(str(body.get("name")), body["state"] == "on", actor), HTTPStatus.OK
+
+
+def _execute_tamper(owner: CentralAdminServer, body: dict[str, Any], action: str,
+                    actor: Actor | None) -> tuple[dict[str, Any], HTTPStatus]:
+    unknown = set(body) - {"action", "station_id"}
+    if unknown:
+        raise ValueError(f"unknown field(s): {', '.join(sorted(unknown))}")
+    ws_id = body.get("station_id")
+    if not isinstance(ws_id, str) or not owner._state.is_registered(ws_id.strip()):
+        raise LookupError("unknown station_id")
+    ws_id = ws_id.strip()
+    if action == "tamper_key":
+        version = owner._service.tamper_key(ws_id, actor)
+        if version is None:
+            raise AdminConflict("this station has no active encryption key")
+    else:
+        version = owner._service.untamper_key(ws_id, actor)
+        if version is None:
+            raise AdminConflict("this station's key is not changed at WM_Central")
+    return {"results": [{"station_id": ws_id, "accepted": True, "key_version": version,
+                         "tampered": action == "tamper_key"}]}, HTTPStatus.OK
+
+
 def _execute_command(owner: CentralAdminServer, body: dict[str, Any], idempotency_key: str,
                      actor: Actor | None = None) -> tuple[dict[str, Any], HTTPStatus]:
     action = body.get("action")
+    if isinstance(action, str) and action in SYSTEM_ACTIONS:
+        return _execute_system_command(owner, body, actor)
     station_selector = body.get("station_id")
+    if action in {"tamper_key", "untamper_key"}:
+        return _execute_tamper(owner, body, action, actor)
     if not isinstance(action, str) or action not in {"start", "block", "activate", "stop", "restore_keys"}:
-        raise ValueError("action must be start, block, activate, stop, or restore_keys")
+        raise ValueError("action must be start, block, activate, stop, restore_keys, tamper_key, untamper_key, "
+                         + ", ".join(sorted(SYSTEM_ACTIONS)))
     if not isinstance(station_selector, str) or not station_selector.strip():
         raise ValueError("station_id must be a registered ID or 'all'")
     station_selector = station_selector.strip()

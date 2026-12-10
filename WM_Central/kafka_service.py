@@ -14,7 +14,8 @@ from common.kafka_contract import (ACTIVATION_REQUESTS, CENTRAL_HEARTBEAT, CENTR
                                    WS_EVENTS, MessageValidationError, decode, envelope, message_key, utc_timestamp)
 from common.event_panel import describe, feed
 from common.kafka_transport import KafkaPublisher, KafkaWorker
-from common.message_crypto import MessageCipher, NoStationKey, UndecryptableMessage
+from common.message_crypto import MessageCipher, NoStationKey, UndecryptableMessage, is_sealed, parse_outer
+from common import messages
 
 from . import audit
 from .audit import Actor
@@ -95,18 +96,135 @@ class CentralKafkaService:
                     break
                 self._record_out(topic, message)
 
+    PARKABLE_REASONS = frozenset({"bad_ciphertext", "unknown_key"})
+
     def _open(self, topic: str, raw: bytes) -> dict[str, Any] | None:
         if self.cipher is None:
             return decode(raw)
         try:
-            return self.cipher.open_bytes(topic, raw)
+            message = self.cipher.open_bytes(topic, raw)
         except UndecryptableMessage as exc:
-            LOGGER.warning("SECURITY: rejected %s message from station %s: %s", topic, exc.ws_id, exc.reason)
-            feed().record("IN", f"WM_WS_E {exc.ws_id or '?'}", "MESSAGE_REJECTED", ws_id=exc.ws_id,
-                          detail=f"{exc.reason}" + (f" (key v{exc.key_version})" if exc.key_version else ""))
-            self.db.audit.record(audit.SECURITY, "MESSAGE_REJECTED", "ALERT", actor=Actor("WS", exc.ws_id),
-                                 ws_id=exc.ws_id, topic=topic, reason=exc.reason, key_version=exc.key_version)
+            self._rejected(topic, raw, exc)
             return None
+        if is_sealed(parse_outer(raw)) and isinstance(message.get("ws_id"), str):
+            self._crypto_recovered(message["ws_id"])
+        return message
+
+    def _rejected(self, topic: str, raw: bytes, exc: UndecryptableMessage) -> None:
+        ws_id = exc.ws_id
+        parked = None
+        if ws_id and exc.reason in self.PARKABLE_REASONS and self.db.is_registered(ws_id):
+            parked = self.db.park_rejected(topic, ws_id, exc.key_version, exc.reason, raw)
+        source_ip = self._source_ip(raw)
+        LOGGER.warning("SECURITY: rejected %s message from station %s: %s%s", topic, ws_id, exc.reason,
+                       f" ({parked} message(s) kept to replay once the keys match)" if parked else "")
+        feed().record("IN", f"WM_WS_E {ws_id or '?'}", "MESSAGE_REJECTED", ws_id=ws_id,
+                      detail=f"{exc.reason}" + (f" (key v{exc.key_version})" if exc.key_version else "")
+                             + (f"; kept for replay ({parked})" if parked else ""))
+        self.db.audit.record(audit.SECURITY, "MESSAGE_REJECTED", "ALERT", actor=Actor("WS", ws_id, source_ip),
+                             ws_id=ws_id, topic=topic, reason=exc.reason,
+                             key_version=exc.key_version, kept_for_replay=bool(parked))
+        if ws_id and exc.reason in self.PARKABLE_REASONS and self.state.mark_crypto_error(ws_id, exc.reason):
+            LOGGER.error("%s", messages.ws_unintelligible(ws_id))
+            feed().record("LOCAL", f"WM_WS_E {ws_id}", "UNINTELLIGIBLE_MESSAGES", ws_id=ws_id,
+                          detail=messages.ws_unintelligible(ws_id))
+
+    def _source_ip(self, raw: bytes) -> str | None:
+        try:
+            outer = parse_outer(raw)
+        except MessageValidationError:
+            return None
+        ws_id = outer.get("ws_id")
+        return self.state.peer_ip(ws_id) if isinstance(ws_id, str) else None
+
+    def _crypto_recovered(self, ws_id: str) -> None:
+        reason = self.state.clear_crypto_error(ws_id)
+        if reason is None:
+            return
+        LOGGER.warning("%s", messages.ws_intelligible_again(ws_id))
+        feed().record("LOCAL", f"WM_WS_E {ws_id}", "MESSAGES_READABLE_AGAIN", ws_id=ws_id,
+                      detail=messages.ws_intelligible_again(ws_id))
+        self.db.audit.record(audit.SECURITY, "KEY_MISMATCH_RESOLVED", "SUCCESS", actor=Actor("WS", ws_id),
+                             ws_id=ws_id, previous_reason=reason)
+
+    def replay_parked(self, ws_id: str | None = None) -> int:
+        if self.cipher is None:
+            return 0
+        replayed = 0
+        still_closed: list[tuple[int, str | None]] = []
+        for parked_id, topic, station, raw in self.db.parked_messages(ws_id):
+            try:
+                message = self.cipher.open_bytes(topic, raw)
+            except UndecryptableMessage:
+                still_closed.append((parked_id, station))
+                continue
+            except MessageValidationError:
+                self.db.delete_parked(parked_id)
+                continue
+            self.db.delete_parked(parked_id)
+            replayed += 1
+            if isinstance(message.get("ws_id"), str):
+                self._crypto_recovered(message["ws_id"])
+            feed().record("IN", f"WM_WS_E {station or '?'}", "MESSAGE_REPLAYED", ws_id=station,
+                          request_id=message.get("request_id"), detail=str(message.get("event_type")))
+            try:
+                if topic == WS_EVENTS:
+                    self._dispatch_engine(message)
+                else:
+                    self._dispatch_activation(message)
+            except MessageValidationError as exc:
+                LOGGER.warning("Replayed message discarded: %s", exc)
+        if replayed:
+            LOGGER.warning("%d message(s) kept during the key mismatch were decrypted and processed (none lost)",
+                           replayed)
+            self.db.audit.record(audit.SECURITY, "REJECTED_MESSAGES_REPLAYED", "SUCCESS", ws_id=ws_id,
+                                 count=replayed)
+        self._discard_foreign_sealed(still_closed)
+        return replayed
+
+    def _discard_foreign_sealed(self, still_closed: list[tuple[int, str | None]]) -> None:
+        dropped: dict[str, int] = {}
+        for parked_id, station in still_closed:
+            if (not station or self.state.crypto_error(station) is not None
+                    or self.db.station_key_tampered(station)):
+                continue
+            self.db.delete_parked(parked_id)
+            dropped[station] = dropped.get(station, 0) + 1
+        for station, count in dropped.items():
+            LOGGER.warning("WS %s: %d kept message(s) were sealed with a key WM_Central never had; discarded "
+                           "(the station re-sends their originals with the agreed key)", station, count)
+            self.db.audit.record(audit.SECURITY, "REJECTED_MESSAGES_DISCARDED", "INFO",
+                                 actor=Actor("WS", station), ws_id=station, count=count,
+                                 reason="sealed with a key changed at the station's end")
+
+
+    def tamper_key(self, ws_id: str, actor: Actor | None = None) -> int | None:
+        version = self.db.tamper_station_key(ws_id)
+        if version is None:
+            return None
+        LOGGER.warning("Key v%s of WS %s CHANGED AT CENTRAL ONLY (simulated mismatch): messages with this "
+                       "station are now unintelligible at both ends", version, ws_id)
+        self.db.audit.record(audit.KEYS, "KEY_TAMPERED", "ALERT", actor=actor or audit.CENTRAL, ws_id=ws_id,
+                             key_version=version, end="WM_Central")
+        feed().record("LOCAL", f"WM_WS_E {ws_id}", "KEY_TAMPERED", ws_id=ws_id,
+                      detail=f"key v{version} changed at WM_Central only")
+        return version
+
+    def untamper_key(self, ws_id: str, actor: Actor | None = None) -> int | None:
+        restored = self.db.untamper_station_key(ws_id)
+        if restored is None:
+            return None
+        version, since = restored
+        resent = self.db.requeue_station_commands(ws_id, since)
+        LOGGER.warning("Key v%s of WS %s restored at WM_Central; %d command(s) sent meanwhile will be re-sent",
+                       version, ws_id, resent)
+        self.db.audit.record(audit.KEYS, "KEY_UNTAMPERED", "SUCCESS", actor=actor or audit.CENTRAL, ws_id=ws_id,
+                             key_version=version, resent_commands=resent)
+        feed().record("LOCAL", f"WM_WS_E {ws_id}", "KEY_RESTORED", ws_id=ws_id,
+                      detail=f"key v{version} restored at WM_Central; {resent} command(s) re-sent")
+        self.replay_parked(ws_id)
+        self.flush_outbox()
+        return version
 
     @staticmethod
     def _peer(topic: str, message: dict[str, Any]) -> str:
@@ -143,20 +261,23 @@ class CentralKafkaService:
             message = self._open(ACTIVATION_REQUESTS, raw)
             if message is None:
                 return True
-            feed().record("IN", f"WM_FO {message.get('operator_id', '')}".strip(), message["event_type"],
-                          ws_id=message.get("ws_id"), request_id=message.get("request_id"),
-                          detail=describe(message["payload"]))
-            self._touch_operator(message)
-            if message["event_type"] == "AVAILABLE_STATIONS_REQUEST":
-                self.handle_available_stations_request(message)
-            elif message["event_type"] == IRRIGATION_STATUS_REQUEST:
-                self.handle_irrigation_status_request(message)
-            else:
-                self.handle_activation(message)
+            self._dispatch_activation(message)
             return True
         except MessageValidationError as exc:
             LOGGER.warning("Discarding malformed activation request: %s", exc)
             return True
+
+    def _dispatch_activation(self, message: dict[str, Any]) -> None:
+        feed().record("IN", f"WM_FO {message.get('operator_id', '')}".strip(), message["event_type"],
+                      ws_id=message.get("ws_id"), request_id=message.get("request_id"),
+                      detail=describe(message["payload"]))
+        self._touch_operator(message)
+        if message["event_type"] == "AVAILABLE_STATIONS_REQUEST":
+            self.handle_available_stations_request(message)
+        elif message["event_type"] == IRRIGATION_STATUS_REQUEST:
+            self.handle_irrigation_status_request(message)
+        else:
+            self.handle_activation(message)
 
     def handle_available_stations_request(self, message: dict[str, Any]) -> None:
         if message.get("event_type") != "AVAILABLE_STATIONS_REQUEST":
@@ -356,12 +477,15 @@ class CentralKafkaService:
             message = self._open(WS_EVENTS, raw)
             if message is None:
                 return True
-            feed().record("IN", f"WM_WS_E {message.get('ws_id', '')}".strip(), message["event_type"],
-                          ws_id=message.get("ws_id"), request_id=message.get("request_id"),
-                          detail=describe(message["payload"]))
-            self.handle_engine_event(message); return True
+            self._dispatch_engine(message); return True
         except MessageValidationError as exc:
             LOGGER.warning("Discarding malformed Engine event: %s", exc); return True
+
+    def _dispatch_engine(self, message: dict[str, Any]) -> None:
+        feed().record("IN", f"WM_WS_E {message.get('ws_id', '')}".strip(), message["event_type"],
+                      ws_id=message.get("ws_id"), request_id=message.get("request_id"),
+                      detail=describe(message["payload"]))
+        self.handle_engine_event(message)
 
     def handle_engine_event(self, message: dict[str, Any]) -> None:
         event_type = message.get("event_type")

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from common import messages
+
 import hmac
 import logging
 from datetime import datetime, timezone
@@ -8,6 +10,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import UUID, uuid4
 
+from common.event_panel import feed
 from common.security import valid_ws_id
 
 from . import admin_api
@@ -41,6 +44,11 @@ def handle(owner: Any, handler: Any, method: str) -> None:
 
     if owner._require_forwarded_https and handler.headers.get("X-Forwarded-Proto", "").lower() != "https":
         handler._reply(HTTPStatus.FORBIDDEN, {"error": "https_required"})
+        return
+    services = getattr(owner, "_services", None)
+    if services is not None and not services.api_enabled:
+        handler._reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "api_central_stopped",
+                                                        "detail": "API_Central was stopped by the admin"})
         return
     if method == "GET" and path == f"{PREFIX}/health":
         handler._reply(HTTPStatus.OK, {"status": "ok", "service": "API_Central", "time": _now()})
@@ -100,6 +108,8 @@ def _scope(owner: Any, handler: Any) -> str | None:
 
 
 def _is_weather_write(method: str, segments: list[str]) -> bool:
+    if method == "PUT" and segments == ["weather", "status"]:
+        return True
     return (len(segments) == 3 and segments[0] == "weather"
             and ((segments[1] == "alerts" and method in {"PUT", "DELETE"})
                  or (segments[1] == "readings" and method in {"PUT", "DELETE"})))
@@ -153,7 +163,10 @@ def _get(owner: Any, handler: Any, segments: list[str], query: dict[str, str], s
     elif segments == ["irrigations"]:
         handler._reply(HTTPStatus.OK, admin_api._irrigation_rows(owner, query))
     elif segments == ["events"]:
-        handler._reply(HTTPStatus.OK, _events(owner, query))
+        handler._reply(HTTPStatus.OK, _events(owner, query, with_ip=scope == ADMIN))
+    elif segments == ["security"]:
+        services = getattr(owner, "_services", None)
+        handler._reply(HTTPStatus.OK, services.status() if services is not None else {})
     else:
         handler._reply(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
@@ -175,7 +188,11 @@ def station_rows(owner: Any) -> list[dict[str, Any]]:
                 "registered": credential is not None,
                 "registered_at": credential.issued_at if credential else None,
             },
+            "token": db.auth_token_info(row["station_id"]),
             "key": row["key"],
+            "crypto_error": (messages.ws_unintelligible(row["station_id"])
+                             if owner._state.crypto_error(row["station_id"]) else None),
+            "parked_messages": db.parked_count(row["station_id"]),
             "fault": row["fault"],
             "operator_id": row["operator_id"],
             "flow_rate_lpm": row["flow_rate_lpm"],
@@ -238,7 +255,7 @@ def _summary(owner: Any) -> dict[str, Any]:
     }
 
 
-def _events(owner: Any, query: dict[str, str]) -> dict[str, Any]:
+def _events(owner: Any, query: dict[str, str], with_ip: bool = False) -> dict[str, Any]:
     try:
         limit = max(1, min(int(query.get("limit", str(EVENTS_DEFAULT_LIMIT))), EVENTS_MAX_LIMIT))
         after = int(query["after"]) if query.get("after") else None
@@ -257,7 +274,7 @@ def _events(owner: Any, query: dict[str, str]) -> dict[str, Any]:
     log = owner._service.db.audit
     text = (query.get("q") or "").strip().lower()
     if not text:
-        entries = [public_entry(e) for e in log.query(limit=limit, after=after, before=before, **filters)]
+        entries = [public_entry(e, with_ip) for e in log.query(limit=limit, after=after, before=before, **filters)]
     else:
         entries, scanned, cursor = [], 0, before
         while len(entries) < limit and scanned < TEXT_SEARCH_SCAN:
@@ -266,7 +283,7 @@ def _events(owner: Any, query: dict[str, str]) -> dict[str, Any]:
                 break
             scanned += len(batch)
             for raw in batch:
-                entry = public_entry(raw)
+                entry = public_entry(raw, with_ip)
                 haystack = " ".join(str(entry.get(k) or "") for k in ("message", "action", "ws_id", "actor_id")).lower()
                 if text in haystack:
                     entries.append(entry)
@@ -280,16 +297,35 @@ def _events(owner: Any, query: dict[str, str]) -> dict[str, Any]:
             "oldest": min((e["audit_id"] for e in entries), default=None)}
 
 
-def public_entry(entry: dict[str, Any]) -> dict[str, Any]:
+def public_entry(entry: dict[str, Any], with_ip: bool = False) -> dict[str, Any]:
+
     details = {key: value for key, value in (entry.get("details") or {}).items()
-               if not (key == "ip" or key.endswith("_ip"))}
+               if with_ip or not (key == "ip" or key.endswith("_ip"))}
     public = {
         "audit_id": entry["audit_id"], "ts": entry["ts"], "category": entry["category"],
         "action": entry["action"], "outcome": entry["outcome"], "actor_type": entry["actor_type"],
         "actor_id": entry["actor_id"], "ws_id": entry["ws_id"], "details": details,
     }
+    if with_ip:
+        public["source_ip"] = entry.get("source_ip")
     public["message"] = describe(public)
     return public
+
+def _system_write(owner: Any, handler: Any, method: str, command: dict[str, Any]) -> None:
+    actor = _actor(handler, ADMIN)
+    try:
+        response, status = admin_api._execute_command(owner, command, _idempotency_key(handler), actor)
+    except admin_api.AdminConflict as exc:
+        response, status = {"error": str(exc)}, HTTPStatus.CONFLICT
+    except ValueError as exc:
+        response, status = {"error": str(exc)}, HTTPStatus.BAD_REQUEST
+    except LookupError as exc:
+        response, status = {"error": str(exc).strip("'\"")}, HTTPStatus.NOT_FOUND
+    owner._state.audit(API, "API_COMMAND", "SUCCESS" if status == HTTPStatus.OK else "FAILURE", actor=actor,
+                       method=method, command=command["action"], http_status=int(status),
+                       error=response.get("error"))
+    handler._reply(status, response)
+
 
 def _write(owner: Any, handler: Any, method: str, segments: list[str]) -> None:
     is_station = len(segments) == 3 and segments[0] == "stations"
@@ -309,6 +345,16 @@ def _write(owner: Any, handler: Any, method: str, segments: list[str]) -> None:
         command = {"action": "activate" if state == "ACTIVE" else "block", "station_id": segments[1]}
     elif is_station and segments[2] == "key" and method == "DELETE":
         command = {"action": "restore_keys", "station_id": segments[1]}
+    elif is_station and segments[2] == "key-tamper" and method in {"PUT", "DELETE"}:
+        _system_write(owner, handler, method, {"action": "tamper_key" if method == "PUT" else "untamper_key",
+                                               "station_id": segments[1]})
+        return
+    elif segments == ["security", "token-ttl"] and method == "PUT":
+        body = handler._read_command()
+        if set(body) != {"seconds"}:
+            raise ValueError('body must be {"seconds": N}')
+        _system_write(owner, handler, method, {"action": "set_token_ttl", "seconds": body["seconds"]})
+        return
     else:
         handler._reply(HTTPStatus.NOT_FOUND, {"error": "not_found"})
         return
@@ -347,6 +393,9 @@ def _weather(owner: Any, handler: Any, method: str, segments: list[str], scope: 
     if not _is_weather_write(method, segments):
         handler._reply(HTTPStatus.NOT_FOUND, {"error": "not_found"})
         return
+    if segments == ["weather", "status"]:
+        _weather_status(owner, handler, _actor(handler, scope))
+        return
     location = _location(segments[2])
     actor = _actor(handler, scope)
     state, db = owner._state, owner._service.db
@@ -355,15 +404,19 @@ def _weather(owner: Any, handler: Any, method: str, segments: list[str], scope: 
             state.forget_weather_reading(location)
             handler._reply(HTTPStatus.OK, {"status": "forgotten", "location": location})
             return
-        body = _body(handler, required={"bad"}, allowed={"temperature_c", "conditions", "bad", "reason"})
+        body = _body(handler, required={"bad"}, allowed={"temperature_c", "conditions", "bad", "reason", "observed_at"})
         if not isinstance(body["bad"], bool):
             raise ValueError("bad must be true or false")
+        observed = body.get("observed_at")
+        if observed is not None and (not isinstance(observed, str) or len(observed) > 40):
+            raise ValueError("observed_at must be an ISO-8601 time")
         state.set_weather_reading(location, {
             "temperature_c": _optional_number(body, "temperature_c"),
             "conditions": _optional_text(body, "conditions", CONDITIONS_MAX),
             "bad": body["bad"],
             "reason": _optional_text(body, "reason", REASON_MAX),
             "updated_at": _now(),
+            "observed_at": observed or _now(),
         })
         handler._reply(HTTPStatus.OK, {"status": "ok", "location": location})
         return
@@ -399,6 +452,41 @@ def _weather(owner: Any, handler: Any, method: str, segments: list[str], scope: 
     handler._reply(HTTPStatus.OK, {"status": "cancelled", "location": cancelled.location, "stations": stations})
 
 
+READING_STALE_SECONDS = 120
+
+
+def _weather_status(owner: Any, handler: Any, actor: Any) -> None:
+    body = _body(handler, required={"openweather"}, allowed={"openweather", "error", "cities", "interval_seconds"})
+    openweather = body["openweather"]
+    if openweather not in {"ok", "down", "unknown"}:
+        raise ValueError("openweather must be ok, down or unknown")
+    error = _optional_text(body, "error", REASON_MAX)
+    interval = body.get("interval_seconds")
+    interval = float(interval) if isinstance(interval, (int, float)) and not isinstance(interval, bool) else None
+    before = owner._state.set_weather_office(openweather, error, interval)
+    if openweather == "down" and before != "down":
+        LOGGER.error("%s (WM_W reports: %s)", messages.WEATHER_UNAVAILABLE, error or "no answer")
+        feed().record("IN", "WM_W", "OPENWEATHER_UNAVAILABLE", detail=messages.WEATHER_UNAVAILABLE)
+        owner._state.audit(WEATHER, "OPENWEATHER_UNAVAILABLE", "FAILURE", actor=actor, error=error,
+                           message=messages.WEATHER_UNAVAILABLE)
+    elif openweather == "ok" and before == "down":
+        LOGGER.warning("%s", messages.WEATHER_RESTORED)
+        feed().record("IN", "WM_W", "OPENWEATHER_RESTORED", detail=messages.WEATHER_RESTORED)
+        owner._state.audit(WEATHER, "OPENWEATHER_RESTORED", "SUCCESS", actor=actor)
+    handler._reply(HTTPStatus.OK, {"status": "ok"})
+
+
+def _is_stale(reading: dict[str, Any]) -> bool:
+    observed = reading.get("observed_at")
+    try:
+        when = datetime.fromisoformat(str(observed).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - when).total_seconds() > READING_STALE_SECONDS
+
+
 def weather_view(owner: Any) -> dict[str, Any]:
     state = owner._state
     views = state.snapshot(registered_only=True)
@@ -407,7 +495,12 @@ def weather_view(owner: Any) -> dict[str, Any]:
         alerts.append({"location": alert.location, "reason": alert.reason, "temperature_c": alert.temperature_c,
                        "conditions": alert.conditions, "raised_at": alert.raised_at,
                        "stations": [v.ws_id for v in views if location_key(v.location) == alert.location_key]})
-    return {"time": _now(), "alerts": alerts, "readings": state.weather_readings(),
+    readings = [{**r, "stale": _is_stale(r)} for r in state.weather_readings()]
+    office = state.weather_office()
+    if office is not None:
+        office["message"] = (messages.WEATHER_UNAVAILABLE if office["connected"] and office["openweather"] == "down"
+                             else None if office["connected"] else "WM_W (the weather office) is not reporting")
+    return {"time": _now(), "alerts": alerts, "readings": readings, "office": office,
             "held_stations": [v.ws_id for v in views if v.weather_hold]}
 
 

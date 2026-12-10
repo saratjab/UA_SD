@@ -284,12 +284,43 @@ class CentralSocketServer:
                           detail=f"not_registered (from {peer_ip})")
             self._send(connection, protocol.auth_fail_message("not_registered"))
             return False
+        token = self._state.auth_token(ws_id)
+        token_problem = self._token_problem(token)
+        if token_problem is not None:
+            self._token_refused(connection, ws_id, token, token_problem)
+            return False
         nonce = security.new_nonce()
         connection.pending_auth = (ws_id, nonce, time.monotonic() + AUTH_CHALLENGE_TTL,
                                    message.get("renew_key") is True)
         feed().record("OUT", f"WM_WS_M {ws_id}", "AUTH_CHALLENGE", ws_id=ws_id)
         return self._send(connection, protocol.auth_challenge_message(
-            ws_id, nonce, security.b64e(credential.salt), credential.iterations))
+            ws_id, nonce, security.b64e(token.salt), token.iterations))
+
+    @staticmethod
+    def _token_problem(token: Any) -> str | None:
+        if token is None:
+            return "no_token"
+        if token.expired(time.time()):
+            return "token_expired"
+        return None
+
+    def _token_refused(self, connection: MonitorConnection, ws_id: str, token: Any, reason: str) -> None:
+        peer_ip = connection.address[0]
+        if reason == "token_expired":
+            detail = (f"token expired at {token.expires_at} (issued {token.issued_at}, "
+                      f"valid {token.ttl_seconds:g} s)")
+            LOGGER.warning("Authentication refused for %s from %s: WM_Registry token expired at %s "
+                           "(issued %s, TTL %g s); the station must request a new token",
+                           ws_id, peer_ip, token.expires_at, token.issued_at, token.ttl_seconds)
+        else:
+            detail = "no WM_Registry token issued"
+            LOGGER.warning("Authentication refused for %s from %s: no WM_Registry token", ws_id, peer_ip)
+        feed().record("IN", f"WM_WS_M {ws_id}", "AUTH_REJECTED", ws_id=ws_id, detail=f"{reason}: {detail} (from {peer_ip})")
+        self._state.audit(audit.AUTH, "AUTH_FAILED", "FAILURE", actor=Actor("WS", ws_id, peer_ip), ws_id=ws_id,
+                          reason=reason, token_issued_at=getattr(token, "issued_at", None),
+                          token_expires_at=getattr(token, "expires_at", None),
+                          token_ttl_seconds=getattr(token, "ttl_seconds", None))
+        self._send(connection, protocol.auth_fail_message(reason))
 
     def _handle_auth_response(self, connection: MonitorConnection, message: dict[str, Any]) -> bool:
         pending, connection.pending_auth = connection.pending_auth, None
@@ -301,13 +332,17 @@ class CentralSocketServer:
         expected_ws_id, nonce, deadline, renew_key = pending
         reason: str | None = None
         credential = self._state.credential(expected_ws_id)
+        token = self._state.auth_token(expected_ws_id)
         if ws_id != expected_ws_id:
             reason = "ws_id_mismatch"
         elif time.monotonic() > deadline:
             reason = "expired_challenge"
         elif credential is None:
             reason = "not_registered"
-        elif not security.verify_proof(credential.verifier, expected_ws_id, nonce, message.get("proof")):
+        elif self._token_problem(token) is not None:
+            self._token_refused(connection, expected_ws_id, token, self._token_problem(token) or "no_token")
+            return False
+        elif not security.verify_proof(token.verifier, expected_ws_id, nonce, message.get("proof")):
             reason = "bad_proof"
         if reason is not None:
             LOGGER.warning("Authentication failed for %s from %s: %s", expected_ws_id, peer_ip, reason)
@@ -345,7 +380,8 @@ class CentralSocketServer:
         self._auth_limiter.success(expected_ws_id)
         actor = Actor("WS", expected_ws_id, peer_ip)
         self._state.audit(audit.AUTH, "AUTH_SUCCEEDED", "SUCCESS", actor=actor, ws_id=expected_ws_id,
-                          method="HMAC-SHA256 challenge-response over TLS", location=location, key_version=key_version)
+                          method="HMAC-SHA256 challenge-response over TLS (WM_Registry token)", location=location,
+                          key_version=key_version, token_expires_at=token.expires_at)
         if key_outcome in {"issued", "renewed"}:
             self._state.audit(audit.KEYS, "KEY_ISSUED" if key_outcome == "issued" else "KEY_RENEWED", "SUCCESS",
                               actor=actor, ws_id=expected_ws_id, key_version=key_version, cipher="AES-256-GCM")
@@ -369,7 +405,11 @@ class CentralSocketServer:
             return False
         if connection.sock.gettimeout() is None:
             connection.sock.settimeout(self._heartbeat_timeout)
-        return self._send(connection, protocol.heartbeat_ack_message(connection.ws_id, message.get("sequence")))
+        ack = protocol.heartbeat_ack_message(connection.ws_id, message.get("sequence"))
+        crypto = self._state.crypto_error(connection.ws_id)
+        if crypto:
+            ack["crypto_error"] = crypto 
+        return self._send(connection, ack)
 
     def _handle_fault(self, connection: MonitorConnection, message: dict[str, Any]) -> bool:
         if connection.ws_id is None:

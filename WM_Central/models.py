@@ -113,6 +113,30 @@ class StationCredential:
 
 
 @dataclass(frozen=True)
+class StationToken:
+    ws_id: str
+    salt: bytes
+    verifier: bytes
+    iterations: int
+    issued_at: str
+    expires_at: str
+    expires_epoch: float
+    ttl_seconds: float
+
+    def expired(self, now: float) -> bool:
+        return now >= self.expires_epoch
+
+
+@dataclass(frozen=True)
+class IssuedToken:
+    token: str
+    issued_at: str
+    expires_at: str
+    expires_epoch: float
+    ttl_seconds: float
+
+
+@dataclass(frozen=True)
 class RegistryResult:
 
     ok: bool
@@ -120,6 +144,7 @@ class RegistryResult:
     station: Station | None = None
     credential: str | None = None
     created: bool = False
+    token: IssuedToken | None = None
 
 
 @dataclass(frozen=True)

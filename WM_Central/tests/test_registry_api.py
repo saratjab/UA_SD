@@ -112,12 +112,13 @@ class RegistryApiTests(DatabaseTestCase):
             rogue.start()
             self.addCleanup(rogue.stop)
             client = RegistryClient(f"https://127.0.0.1:{rogue.port}", client_context(), timeout=5)
-            with self.assertRaisesRegex(RegistryError, "unreachable"):
+            with self.assertRaisesRegex(RegistryError, "not responding"):
                 client.register("WS_001", "Alicante", enrollment_token=TOKEN)
         self.assertFalse(self.db.is_registered("WS_001"))
 
-    def test_registry_credential_authenticates_on_the_tls_station_socket(self) -> None:
-        credential = self.register()
+    def test_registry_token_authenticates_on_the_tls_station_socket(self) -> None:
+        status, body = self.client.register("WS_001", "Alicante", enrollment_token=TOKEN)
+        credential = body["token"]
         central = CentralSocketServer("127.0.0.1", 0, StateManager(self.db), ssl_context=server_context())
         central.start()
         self.addCleanup(central.stop)

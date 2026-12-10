@@ -79,6 +79,8 @@ class StateManager:
         self._telemetry: dict[str, tuple[float | None, float | None]] = {}
         self._termination_outgoing: Any = None
         self._weather_readings: dict[str, dict[str, Any]] = {}
+        self._crypto_errors: dict[str, str] = {}
+        self._weather_office: dict[str, Any] | None = None
 
         for irrigation in self._db.list_irrigations():
             if irrigation.total_volume_l is not None:
@@ -143,7 +145,34 @@ class StateManager:
                 for view in self.snapshot(registered_only=True)]
 
     def key_info(self, ws_id: str) -> dict[str, Any]:
-        return self._db.station_key_info(ws_id)
+        info = self._db.station_key_info(ws_id)
+        info["tampered_at_central"] = self._db.station_key_tampered(ws_id)
+        return info
+
+
+    def mark_crypto_error(self, ws_id: str, reason: str) -> bool:
+        with self._lock:
+            new = ws_id not in self._crypto_errors
+            self._crypto_errors[ws_id] = reason
+        return new
+
+    def clear_crypto_error(self, ws_id: str) -> str | None:
+        with self._lock:
+            return self._crypto_errors.pop(ws_id, None)
+
+    def crypto_error(self, ws_id: str) -> str | None:
+        with self._lock:
+            return self._crypto_errors.get(ws_id)
+
+    def peer_ip(self, ws_id: str) -> str | None:
+        with self._lock:
+            connection = self._connections.get(ws_id)
+        address = getattr(connection, "address", None)
+        return address[0] if isinstance(address, tuple) and address else None
+
+    def crypto_errors(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._crypto_errors)
 
     def location(self, ws_id: str) -> str:
         station = self._db.get_station(ws_id)
@@ -151,6 +180,9 @@ class StateManager:
 
     def credential(self, ws_id: str) -> StationCredential | None:
         return self._db.get_credential(ws_id)
+
+    def auth_token(self, ws_id: str):
+        return self._db.get_auth_token(ws_id)
 
     def is_current(self, ws_id: str, connection: Any) -> bool:
         with self._lock:
@@ -238,6 +270,26 @@ class StateManager:
         with self._lock:
             return [dict(r) for _, r in sorted(self._weather_readings.items())]
 
+    WEATHER_OFFICE_STALE_SECONDS = 30.0
+
+    def set_weather_office(self, openweather: str, error: str | None, interval: float | None) -> str | None:
+        import time as _time
+        with self._lock:
+            before = self._weather_office["openweather"] if self._weather_office else None
+            self._weather_office = {"openweather": openweather, "error": error, "interval_seconds": interval,
+                                    "last_seen": _utc_now(), "_mono": _time.monotonic()}
+        return before
+
+    def weather_office(self) -> dict[str, Any] | None:
+        import time as _time
+        with self._lock:
+            office = dict(self._weather_office) if self._weather_office else None
+        if office is None:
+            return None
+        limit = max(self.WEATHER_OFFICE_STALE_SECONDS, 3 * (office.get("interval_seconds") or 0))
+        office["connected"] = _time.monotonic() - office.pop("_mono") <= limit
+        return office
+
     def forget_weather_reading(self, location: str) -> None:
         with self._lock:
             self._weather_readings.pop(location_key(location), None)
@@ -290,3 +342,8 @@ class StateManager:
     def update_telemetry(self, ws_id: str, flow_rate_lpm: float, accumulated_volume_liters: float) -> None:
         with self._lock:
             self._telemetry[ws_id] = (flow_rate_lpm, accumulated_volume_liters)
+
+
+def _utc_now() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")

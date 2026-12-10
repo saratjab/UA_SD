@@ -32,8 +32,9 @@ class DatabaseTestCase(unittest.TestCase):
     def enroll(self, ws_id: str = "WS_001", location: str = "North Garden") -> str:
         result = self.db.registry_register(ws_id, location, iterations=TEST_PBKDF2_ITERATIONS)
         assert result.ok, result.reason
-        assert result.credential is not None
-        return result.credential
+        assert result.credential is not None and result.token is not None
+        self.enrolled_credential = result.credential
+        return result.token.token
 
 
 TEST_PBKDF2_ITERATIONS = 1000

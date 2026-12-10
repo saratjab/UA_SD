@@ -152,7 +152,7 @@ class ControlAndMonitoringTests(DatabaseTestCase):
 
     def test_numbered_menu_dispatches_status_and_rejects_invalid_input(self) -> None:
         with self.assertLogs("central-test", level="ERROR") as captured:
-            self.assertTrue(execute_menu_choice("13", self.state, self.service, self.log))
+            self.assertTrue(execute_menu_choice("99", self.state, self.service, self.log))
             self.assertTrue(execute_menu_choice("1", self.state, self.service, self.log))
         self.assertIn("Invalid menu choice", "\n".join(captured.output))
 

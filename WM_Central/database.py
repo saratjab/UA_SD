@@ -4,12 +4,13 @@ import logging
 import json
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from common.kafka_contract import CENTRAL_OPERATOR_ID, LOCAL_OPERATOR_ID, message_key
+from common.kafka_contract import CENTRAL_OPERATOR_ID, LOCAL_OPERATOR_ID, WS_COMMANDS, message_key
 
 from .models import (
     WeatherAlert,
@@ -24,6 +25,8 @@ from .models import (
     RegistryResult,
     Station,
     StationCredential,
+    StationToken,
+    IssuedToken,
 )
 from common.message_crypto import new_station_key
 
@@ -32,6 +35,7 @@ from common.security import (
     DEFAULT_PBKDF2_ITERATIONS,
     clean_location,
     derive_verifier,
+    new_auth_token,
     new_credential,
     new_salt,
     valid_ws_id,
@@ -52,6 +56,13 @@ _LIVE_SQL = "('AUTHORIZED', 'WATERING')"
 
 def location_key(location: str | None) -> str:
     return (location or "").split(",", 1)[0].strip().casefold()
+
+
+DEFAULT_TOKEN_TTL_SECONDS = 60.0
+
+
+def epoch_to_iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def utc_now() -> str:
@@ -264,7 +275,8 @@ class Database:
 
 
     def registry_register(self, ws_id: str, location: str,
-                          *, iterations: int = DEFAULT_PBKDF2_ITERATIONS) -> RegistryResult:
+                          *, iterations: int = DEFAULT_PBKDF2_ITERATIONS,
+                          token_ttl: float = DEFAULT_TOKEN_TTL_SECONDS) -> RegistryResult:
 
         if not valid_ws_id(ws_id):
             return RegistryResult(False, "invalid_ws_id")
@@ -291,8 +303,54 @@ class Database:
                 "VALUES (?, ?, ?, ?, ?)",
                 (ws_id, salt, verifier, iterations, now),
             )
+            token = self._store_token(conn, ws_id, token_ttl, iterations)
             station = _station(conn.execute("SELECT * FROM watering_stations WHERE ws_id = ?", (ws_id,)).fetchone())
-        return RegistryResult(True, None, station, credential, created=True)
+        return RegistryResult(True, None, station, credential, created=True, token=token)
+
+    @staticmethod
+    def _store_token(conn: sqlite3.Connection, ws_id: str, ttl: float, iterations: int,
+                     now: float | None = None) -> IssuedToken:
+        issued = time.time() if now is None else now
+        expires = issued + ttl
+        token = new_auth_token()
+        salt = new_salt()
+        conn.execute(
+            "INSERT INTO station_tokens (ws_id, salt, verifier, iterations, issued_at, expires_at, expires_epoch, "
+            "ttl_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (ws_id) DO UPDATE SET salt = excluded.salt, verifier = excluded.verifier, "
+            "iterations = excluded.iterations, issued_at = excluded.issued_at, expires_at = excluded.expires_at, "
+            "expires_epoch = excluded.expires_epoch, ttl_seconds = excluded.ttl_seconds",
+            (ws_id, salt, derive_verifier(token, salt, iterations), iterations, epoch_to_iso(issued),
+             epoch_to_iso(expires), expires, ttl),
+        )
+        return IssuedToken(token, epoch_to_iso(issued), epoch_to_iso(expires), expires, ttl)
+
+    def issue_auth_token(self, ws_id: str, ttl: float, *, iterations: int = DEFAULT_PBKDF2_ITERATIONS,
+                         now: float | None = None) -> IssuedToken | None:
+        if ttl <= 0:
+            raise ValueError("token TTL must be positive")
+        with self.transaction() as conn:
+            if not conn.execute("SELECT 1 FROM station_credentials WHERE ws_id = ?", (ws_id,)).fetchone():
+                return None
+            return self._store_token(conn, ws_id, ttl, iterations, now)
+
+    def get_auth_token(self, ws_id: str) -> StationToken | None:
+        row = self._one("SELECT * FROM station_tokens WHERE ws_id = ?", (ws_id,))
+        if row is None:
+            return None
+        return StationToken(row["ws_id"], bytes(row["salt"]), bytes(row["verifier"]), int(row["iterations"]),
+                            row["issued_at"], row["expires_at"], float(row["expires_epoch"]),
+                            float(row["ttl_seconds"]))
+
+    def auth_token_info(self, ws_id: str, now: float | None = None) -> dict[str, Any]:
+        token = self.get_auth_token(ws_id)
+        if token is None:
+            return {"state": "NONE", "issued_at": None, "expires_at": None, "ttl_seconds": None,
+                    "seconds_left": None}
+        left = token.expires_epoch - (time.time() if now is None else now)
+        return {"state": "VALID" if left > 0 else "EXPIRED", "issued_at": token.issued_at,
+                "expires_at": token.expires_at, "ttl_seconds": token.ttl_seconds,
+                "seconds_left": max(0, round(left, 1))}
 
     def registry_update_location(self, ws_id: str, location: str) -> RegistryResult:
         clean = clean_location(location)
@@ -307,6 +365,7 @@ class Database:
 
     def registry_unregister(self, ws_id: str) -> bool:
         with self.transaction() as conn:
+            conn.execute("DELETE FROM station_tokens WHERE ws_id = ?", (ws_id,))
             cursor = conn.execute("DELETE FROM station_credentials WHERE ws_id = ?", (ws_id,))
             conn.execute("DELETE FROM station_keys WHERE ws_id = ?", (ws_id,))
         return cursor.rowcount > 0
@@ -360,11 +419,73 @@ class Database:
                          "WHERE ws_id = ?", (key, version, now, ws_id))
             return "renewed", version, key
 
+
+    def tamper_station_key(self, ws_id: str) -> int | None:
+        with self.transaction() as conn:
+            row = conn.execute("SELECT key, key_version FROM station_keys WHERE ws_id = ?", (ws_id,)).fetchone()
+            if row is None or row["key"] is None:
+                return None
+            if conn.execute("SELECT 1 FROM station_key_tamper WHERE ws_id = ?", (ws_id,)).fetchone() is None:
+                conn.execute("INSERT INTO station_key_tamper (ws_id, original, key_version, tampered_at) "
+                             "VALUES (?, ?, ?, ?)", (ws_id, bytes(row["key"]), int(row["key_version"]), self._clock()))
+            conn.execute("UPDATE station_keys SET key = ? WHERE ws_id = ?", (new_station_key(), ws_id))
+        return int(row["key_version"])
+
+    def untamper_station_key(self, ws_id: str) -> tuple[int, str] | None:
+        with self.transaction() as conn:
+            row = conn.execute("SELECT original, key_version, tampered_at FROM station_key_tamper WHERE ws_id = ?",
+                               (ws_id,)).fetchone()
+            if row is None:
+                return None
+            conn.execute("UPDATE station_keys SET key = ? WHERE ws_id = ? AND key_version = ?",
+                         (bytes(row["original"]), ws_id, int(row["key_version"])))
+            conn.execute("DELETE FROM station_key_tamper WHERE ws_id = ?", (ws_id,))
+        return int(row["key_version"]), row["tampered_at"]
+
+    def station_key_tampered(self, ws_id: str) -> bool:
+        return self._one("SELECT 1 FROM station_key_tamper WHERE ws_id = ?", (ws_id,)) is not None
+
+    def requeue_station_commands(self, ws_id: str, since: str) -> int:        
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE kafka_outbox SET delivered_at = NULL WHERE delivered_at IS NOT NULL AND delivered_at >= ? "
+                "AND topic = ? AND json_extract(message_json, '$.ws_id') = ?", (since, WS_COMMANDS, ws_id))
+            return cursor.rowcount
+
+
+    MAX_PARKED_MESSAGES = 1000
+
+    def park_rejected(self, topic: str, ws_id: str | None, key_version: int | None, reason: str, raw: bytes) -> int:
+        with self.transaction() as conn:
+            conn.execute("INSERT INTO rejected_messages (topic, ws_id, key_version, reason, raw, received_at) "
+                         "VALUES (?, ?, ?, ?, ?, ?)", (topic, ws_id, key_version, reason, bytes(raw), self._clock()))
+            conn.execute("DELETE FROM rejected_messages WHERE id NOT IN "
+                         "(SELECT id FROM rejected_messages ORDER BY id DESC LIMIT ?)", (self.MAX_PARKED_MESSAGES,))
+            return int(conn.execute("SELECT COUNT(*) FROM rejected_messages WHERE ws_id IS ?", (ws_id,)).fetchone()[0])
+
+    def parked_messages(self, ws_id: str | None = None, limit: int = 200) -> list[tuple[int, str, str | None, bytes]]:
+        if ws_id is None:
+            rows = self._all("SELECT id, topic, ws_id, raw FROM rejected_messages ORDER BY id LIMIT ?", (limit,))
+        else:
+            rows = self._all("SELECT id, topic, ws_id, raw FROM rejected_messages WHERE ws_id = ? ORDER BY id LIMIT ?",
+                             (ws_id, limit))
+        return [(int(r["id"]), r["topic"], r["ws_id"], bytes(r["raw"])) for r in rows]
+
+    def delete_parked(self, message_id: int) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM rejected_messages WHERE id = ?", (message_id,))
+
+    def parked_count(self, ws_id: str | None = None) -> int:
+        if ws_id is None:
+            return int(self._one("SELECT COUNT(*) AS n FROM rejected_messages")["n"])
+        return int(self._one("SELECT COUNT(*) AS n FROM rejected_messages WHERE ws_id = ?", (ws_id,))["n"])
+
     def revoke_station_key(self, ws_id: str) -> int | None:
         with self.transaction() as conn:
             row = conn.execute("SELECT key, key_version FROM station_keys WHERE ws_id = ?", (ws_id,)).fetchone()
             if row is None or row["key"] is None:
                 return None
+            conn.execute("DELETE FROM station_key_tamper WHERE ws_id = ?", (ws_id,))
             conn.execute("UPDATE station_keys SET key = NULL, revoked_at = ? WHERE ws_id = ?", (self._clock(), ws_id))
         return int(row["key_version"])
 

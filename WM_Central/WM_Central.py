@@ -15,8 +15,10 @@ from .state_manager import StateManager
 from .kafka_service import CentralKafkaService
 from common.kafka_transport import KafkaPublisher, KafkaUnavailable
 from common.message_crypto import MessageCipher, encryption_required
-from common.security import SecurityConfigurationError, TLSSettings, server_tls_context
+from common.security import SecurityConfigurationError, TLSSettings, reloading_server_tls_context
 from WM_Registry.registry_api import RegistryServer
+from common.security_settings import SecuritySettings
+from .services import CentralServices
 
 
 LOGGER = logging.getLogger("wm_central")
@@ -34,7 +36,7 @@ def main(argv: list[str] | None = None) -> int:
     configure_logging(config.log_level)
 
     try:
-        tls_context = server_tls_context(getattr(config, "tls", TLSSettings(require=False)))
+        tls_context = reloading_server_tls_context(getattr(config, "tls", TLSSettings(require=False)))
     except (SecurityConfigurationError, OSError, ValueError) as exc:
         LOGGER.error("TLS configuration error: %s", exc)
         return 2
@@ -53,6 +55,10 @@ def main(argv: list[str] | None = None) -> int:
                     tls="on" if tls_context is not None else "OFF (development)",
                     station_message_encryption="on" if encryption_required() else "OFF (development)",
                     registry_port=getattr(config, "registry_port", 0) or None)
+    if tls_context is not None:
+        tls_context._on_reload = lambda path: db.audit.record(
+            audit.SECURITY, "TLS_CERT_RELOADED", "INFO", certificate=path,
+            message="TLS certificate/key replaced on disk and reloaded without restart")
     state = StateManager(db)
     log_station_table(LOGGER, state)
 
@@ -79,6 +85,9 @@ def main(argv: list[str] | None = None) -> int:
     server = CentralSocketServer(config.socket_host, config.socket_port, state,
                                  heartbeat_timeout=getattr(config, "monitor_heartbeat_timeout", 5.0),
                                  ssl_context=tls_context)
+    security_settings = SecuritySettings()
+    LOGGER.info("WM_Registry tokens are valid for %g s (%s; edit %s at any time, no restart needed)",
+                security_settings.token_ttl_seconds(), security_settings.token_ttl_source(), security_settings.path)
     registry_server = (
         RegistryServer(
             config.registry_host,
@@ -87,10 +96,12 @@ def main(argv: list[str] | None = None) -> int:
             enrollment_token=config.registry_enrollment_token or "",
             ssl_context=None if config.registry_behind_https_proxy else tls_context,
             require_forwarded_https=config.registry_behind_https_proxy,
+            settings=security_settings,
         )
         if getattr(config, "registry_port", 0) > 0
         else None
     )
+    services = CentralServices(state, settings=security_settings, registry_server=registry_server)
     outbox_thread: threading.Thread | None = None
     admin_server = (
         CentralAdminServer(
@@ -102,12 +113,13 @@ def main(argv: list[str] | None = None) -> int:
             require_forwarded_https=config.admin_require_forwarded_https,
             read_token=getattr(config, "api_read_token", None),
             weather_token=getattr(config, "weather_api_token", None),
+            services=services,
         )
         if kafka is not None and config.admin_port > 0
         else None
     )
     if kafka is not None:
-        start_control_menu(state, kafka, stop)
+        start_control_menu(state, kafka, stop, services=services)
         outbox_thread = threading.Thread(target=_outbox_loop, args=(kafka, stop), name="central-outbox", daemon=True)
         outbox_thread.start()
     else:
@@ -165,6 +177,11 @@ def _outbox_loop(service: CentralKafkaService, stop: threading.Event) -> None:
                 service.prune_outbox()
             except Exception:
                 LOGGER.exception("Could not prune delivered outbox messages")
+        if ticks % 5 == 2:
+            try:
+                service.replay_parked()
+            except Exception:
+                LOGGER.exception("Could not replay the messages kept during a key mismatch")
         if ticks % 2 == 0:
             try:
                 service.sync_weather_holds()
