@@ -14,12 +14,15 @@ const STATIC_FILES = {
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
 const WS_ID = '[A-Za-z0-9_-]{1,64}';
-const API_PATH = new RegExp(`^/api/v1/(health|summary|meta|stations|stations/${WS_ID}|operators|irrigations|events|events/verify|weather)$`);
+const API_PATH = new RegExp(`^/api/v1/(health|summary|meta|stations|stations/${WS_ID}|operators|irrigations|events|events/verify|weather|security)$`);
 const WRITE_ROUTES = [
   ['POST', new RegExp(`^/api/v1/stations/${WS_ID}/irrigation$`)],
   ['DELETE', new RegExp(`^/api/v1/stations/${WS_ID}/irrigation$`)],
   ['PUT', new RegExp(`^/api/v1/stations/${WS_ID}/activation$`)],
   ['DELETE', new RegExp(`^/api/v1/stations/${WS_ID}/key$`)],
+  ['PUT', new RegExp(`^/api/v1/stations/${WS_ID}/key-tamper$`)],
+  ['DELETE', new RegExp(`^/api/v1/stations/${WS_ID}/key-tamper$`)],
+  ['PUT', /^\/api\/v1\/security\/token-ttl$/],
 ];
 const MAX_QUERY = 512;
 const MAX_UPSTREAM_BYTES = 2 * 1024 * 1024;
@@ -362,7 +365,9 @@ function createFrontServer(config, log = console) {
           send(res, 404, { error: 'not_found' });
           return;
         }
-        forward(req, res, { method: 'GET', pathname: url.pathname + url.search, token: config.readToken });
+        const session = url.pathname === '/api/v1/events' ? sessions.get(parseCookies(req.headers.cookie)[SESSION_COOKIE]) : null;
+        forward(req, res, { method: 'GET', pathname: url.pathname + url.search,
+          token: session ? session.token : config.readToken });
         return;
       }
       const allowed = WRITE_ROUTES.some(([method, pattern]) => method === req.method && pattern.test(url.pathname));

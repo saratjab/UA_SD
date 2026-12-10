@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from common import security
+from common.security_settings import SecuritySettings
 from common.event_panel import feed
 from WM_Central.audit import REGISTRY, SECURITY, Actor
 from common.web_console import security_headers
@@ -22,6 +23,7 @@ MAX_REQUEST_BYTES = 4 * 1024
 MAX_CONCURRENT_REQUESTS = 32
 TLS_HANDSHAKE_TIMEOUT = 10.0
 STATIONS_PREFIX = "/v1/stations/"
+TOKEN_SUFFIX = "/token"
 
 
 class _RegistryHTTPServer(ThreadingHTTPServer):
@@ -87,6 +89,7 @@ class RegistryServer:
         ssl_context: ssl.SSLContext | None,
         require_forwarded_https: bool = False,
         iterations: int = security.DEFAULT_PBKDF2_ITERATIONS,
+        settings: SecuritySettings | None = None,
     ) -> None:
         if not enrollment_token:
             raise ValueError("REGISTRY_ENROLLMENT_TOKEN is required to run WM_Registry")
@@ -98,6 +101,7 @@ class RegistryServer:
         self._ssl_context = ssl_context
         self._require_forwarded_https = require_forwarded_https
         self._iterations = iterations
+        self.settings = settings or SecuritySettings()
         self._server: _RegistryHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -142,7 +146,34 @@ class RegistryServer:
             "location": station.location if station else None,
             "registered_at": station.registered_at if station else None,
             "credential_issued_at": credential.issued_at if credential else None,
+            "token": self._db.auth_token_info(ws_id) if registered else None,
         }
+
+    def token_ttl(self) -> float:
+        return self.settings.token_ttl_seconds()
+
+    @staticmethod
+    def _token_body(token: Any) -> dict[str, Any]:
+        return {"token": token.token, "token_issued_at": token.issued_at, "token_expires_at": token.expires_at,
+                "token_expires_epoch": token.expires_epoch, "token_ttl_seconds": token.ttl_seconds}
+
+    def new_token(self, ws_id: str, bearer: str | None, peer: str) -> tuple[HTTPStatus, dict[str, Any]]:
+        if not self._db.is_registered(ws_id):
+            self._audit("TOKEN_REJECTED", "FAILURE", ws_id, peer, reason="not_registered")
+            return HTTPStatus.NOT_FOUND, {"error": "not_registered"}
+        if bearer is None or not self._credential_ok(ws_id, bearer):
+            self._record(ws_id, "TOKEN_REJECTED", f"bad credential (from {peer})")
+            self._audit("TOKEN_REJECTED", "FAILURE", ws_id, peer, reason="bad_credential")
+            return HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"}
+        token = self._db.issue_auth_token(ws_id, self.token_ttl(), iterations=self._iterations)
+        if token is None:
+            return HTTPStatus.NOT_FOUND, {"error": "not_registered"}
+        self._record(ws_id, "TOKEN_ISSUED", f"valid {token.ttl_seconds:g} s until {token.expires_at} (from {peer})")
+        self._audit("TOKEN_ISSUED", "SUCCESS", ws_id, peer, ttl_seconds=token.ttl_seconds,
+                    expires_at=token.expires_at)
+        LOGGER.info("New token for WS %s (valid %g s, until %s) from %s", ws_id, token.ttl_seconds,
+                    token.expires_at, peer)
+        return HTTPStatus.CREATED, {"ws_id": ws_id, **self._token_body(token)}
 
     def put(self, ws_id: str, body: dict[str, Any], bearer: str | None, enrollment: str | None,
             peer: str) -> tuple[HTTPStatus, dict[str, Any]]:
@@ -161,28 +192,43 @@ class RegistryServer:
             result = self._db.registry_update_location(ws_id, location)
             if not result.ok:
                 return HTTPStatus.CONFLICT, {"error": result.reason}
-            self._record(ws_id, "REGISTRY_UPDATED", f"location {location} (from {peer})")
-            self._audit("WS_LOCATION_UPDATED", "SUCCESS", ws_id, peer, location=location)
-            return HTTPStatus.OK, {"ws_id": ws_id, "location": location, "registered": True}
+            token = self._db.issue_auth_token(ws_id, self.token_ttl(), iterations=self._iterations)
+            self._record(ws_id, "REGISTRY_UPDATED", f"location {location}; new token valid "
+                                                    f"{token.ttl_seconds:g} s (from {peer})" if token else
+                         f"location {location} (from {peer})")
+            self._audit("WS_LOCATION_UPDATED", "SUCCESS", ws_id, peer, location=location,
+                        token_expires_at=token.expires_at if token else None)
+            body: dict[str, Any] = {"ws_id": ws_id, "location": location, "registered": True}
+            if token is not None:
+                body.update(self._token_body(token))
+            return HTTPStatus.OK, body
         if enrollment is None or not hmac.compare_digest(enrollment.encode("utf-8"), self._token.encode("utf-8")):
             self._record(ws_id, "REGISTRY_REJECTED", f"missing/invalid enrollment token (from {peer})")
             self._audit("REGISTRATION_REJECTED", "FAILURE", ws_id, peer,
                         reason="missing_enrollment_token" if enrollment is None else "bad_enrollment_token")
             return HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"}
-        result = self._db.registry_register(ws_id, location, iterations=self._iterations)
+        result = self._db.registry_register(ws_id, location, iterations=self._iterations,
+                                            token_ttl=self.token_ttl())
         if not result.ok:
             status = HTTPStatus.CONFLICT if result.reason == "already_registered" else HTTPStatus.BAD_REQUEST
             return status, {"error": result.reason}
-        self._record(ws_id, "REGISTERED", f"at {location} (from {peer})")
-        self._audit("WS_REGISTERED", "SUCCESS", ws_id, peer, location=location, credential="issued (shown once)")
+        token = result.token
+        self._record(ws_id, "REGISTERED", f"at {location}; token valid {token.ttl_seconds:g} s (from {peer})"
+                     if token else f"at {location} (from {peer})")
+        self._audit("WS_REGISTERED", "SUCCESS", ws_id, peer, location=location, credential="issued (shown once)",
+                    token_ttl_seconds=token.ttl_seconds if token else None,
+                    token_expires_at=token.expires_at if token else None)
         LOGGER.info("WS %s registered at %s from %s", ws_id, location, peer)
-        return HTTPStatus.CREATED, {
+        body = {
             "ws_id": ws_id,
             "location": location,
             "registered": True,
             "registered_at": result.station.registered_at if result.station else None,
             "credential": result.credential,
         }
+        if token is not None:
+            body.update(self._token_body(token))
+        return HTTPStatus.CREATED, body
 
     def delete(self, ws_id: str, bearer: str | None, peer: str) -> tuple[HTTPStatus, dict[str, Any] | None]:
         if not self._db.is_registered(ws_id):
@@ -254,7 +300,15 @@ def _handler_type(owner: RegistryServer) -> type[BaseHTTPRequestHandler]:
                 self._reply(*owner.delete(ws_id, self._bearer(), self.client_address[0]))
 
         def do_POST(self) -> None:
-            self._reply(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method_not_allowed"})
+            path = self._checked_path()
+            if path is None:
+                return
+            if not (path.startswith(STATIONS_PREFIX) and path.endswith(TOKEN_SUFFIX)):
+                self._reply(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method_not_allowed"})
+                return
+            ws_id = self._ws_id(path[:-len(TOKEN_SUFFIX)])
+            if ws_id is not None:
+                self._reply(*owner.new_token(ws_id, self._bearer(), self.client_address[0]))
 
 
         def _checked_path(self) -> str | None:

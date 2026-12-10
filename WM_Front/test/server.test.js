@@ -159,7 +159,13 @@ test('writes need a session and the page header, then use the admin token', asyn
     assert.equal((await get(`${frontUrl}${p}`, { method, headers: { ...FRONT, Cookie: cookie }, body: b })).status, 200, p);
   }
   upstreamRequests = [];
+  await get(`${frontUrl}/api/v1/stations`, { headers: { Cookie: cookie } });
+  assert.equal(upstreamRequests[0].headers.authorization, 'Bearer read-secret');
+  upstreamRequests = [];
   await get(`${frontUrl}/api/v1/events?all=1&ws_id=WS_001`, { headers: { Cookie: cookie } });
+  assert.equal(upstreamRequests[0].headers.authorization, `Bearer ${ADMIN}`);
+  upstreamRequests = [];
+  await get(`${frontUrl}/api/v1/events?all=1&ws_id=WS_001`);
   assert.equal(upstreamRequests[0].headers.authorization, 'Bearer read-secret');
 });
 

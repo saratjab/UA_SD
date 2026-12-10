@@ -6,7 +6,7 @@ import os
 import sys
 import threading
 
-from common.security import SecurityConfigurationError, parse_bool, server_tls_context, tls_settings_from_env
+from common.security import SecurityConfigurationError, parse_bool, reloading_server_tls_context, tls_settings_from_env
 from WM_Central.config import DEFAULT_DB_PATH
 from WM_Central.database import Database
 
@@ -40,7 +40,7 @@ def main(argv: list[str] | None = None) -> int:
         settings = tls_settings_from_env()
         if behind_proxy:
             settings = type(settings)(require=False)
-        context = server_tls_context(settings)
+        context = reloading_server_tls_context(settings)
     except (SecurityConfigurationError, OSError, ValueError) as exc:
         LOGGER.error("TLS configuration error: %s", exc)
         return 2

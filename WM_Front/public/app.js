@@ -29,9 +29,9 @@
 
   const STATUS = {
     AVAILABLE: ['Available', 'ok'],
-    WATERING: ['Watering', 'info'],
+    WATERING: ['Watering', 'ok blink'],
     LEAK: ['Leak', 'bad'],
-    OUT_OF_SERVICE: ['Out of service', 'warn'],
+    OUT_OF_SERVICE: ['Out of Service', 'warn'],
     DISCONNECTED: ['Disconnected', 'off'],
     AUTHORIZED: ['Authorised', 'info'],
     ENDED: ['Ended', 'off'],
@@ -215,6 +215,23 @@
       if (res.status === 401) applySession(false);
     }
     refresh();
+  }
+
+  $('ttl-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const seconds = Number($('ttl-input').value);
+    await act(`Token lifetime set to ${seconds} s`, 'PUT', '/api/v1/security/token-ttl', { seconds });
+    $('ttl-input').value = '';
+  });
+
+  function renderSecurity(res) {
+    if (!res || !res.ok) return;
+    const sec = res.body || {};
+    $('token-ttl').textContent = typeof sec.token_ttl_seconds === 'number'
+      ? `lifetime ${sec.token_ttl_seconds} s (applies to the next token; no restart)` : 'lifetime –';
+    const reg = sec.registry || {};
+    $('services-state').textContent = `API_Central ${sec.api_central?.running === false ? 'stopped' : 'running'} · `
+      + `WM_Registry ${reg.configured === false ? 'not configured' : reg.running ? 'running' : 'stopped'}`;
   }
 
   let startTarget = null;
@@ -437,12 +454,20 @@
       s.weather?.held ? chip(`weather: ${s.weather.reason || 'alert'}`, 'warn') : null)));
   }
 
+  function tokenText(t) {
+    if (!t || !t.state || t.state === 'NONE') return 'none issued';
+    const ttl = typeof t.ttl_seconds === 'number' ? ` (lifetime ${t.ttl_seconds} s)` : '';
+    if (t.state === 'EXPIRED') return `EXPIRED at ${clock(t.expires_at)}${ttl} · the Monitor must get a new token to authenticate again`;
+    return `valid · ${Math.round(t.seconds_left)} s left${ttl}`;
+  }
+
   function stationCard(s) {
     const key = s.key || {};
     const reg = s.registration || {};
     const irrigation = s.irrigation;
     const facts = [
       ['Location', dash(s.location)],
+      ['Water supplied', typeof s.total_volume_liters === 'number' ? `${num(s.total_volume_liters, 2)} L` : '0.00 L'],
       ['Connection', s.connected ? 'Connected' : 'Disconnected'],
       ['Activation', s.activation === 'BLOCKED' ? 'Blocked by admin' : 'Active'],
       ['Weather', s.weather?.held
@@ -450,6 +475,7 @@
         : 'OK (no WM_W alert)'],
       ['Encryption key', key.state === 'NONE' || !key.state ? 'none yet' : `AES v${key.key_version} · ${key.state === 'ACTIVE' ? 'active' : 'revoked'}`],
       ['Registered', reg.registered_at ? clock(reg.registered_at) : '–'],
+      ['Auth token', tokenText(s.token)],
     ];
     return el('article', { class: `station s-${s.status}` },
       el('header', {},
@@ -466,6 +492,8 @@
           el('span', {}, `${num(irrigation.volume_liters, 2)} L`),
           el('span', {}, `${num(irrigation.flow_rate_lpm)} L/min`))) : null,
       s.fault ? el('div', { class: 'fault' }, `Fault: ${s.fault}`) : null,
+      s.crypto_error ? el('div', { class: 'alert-line' }, s.crypto_error) : null,
+      !s.connected ? el('div', { class: 'warn-line' }, `WS ${s.station_id} not available. WS out of service.`) : null,
       stationActions(s),
       el('a', { class: 'link small', href: `#logs?ws_id=${encodeURIComponent(s.station_id)}` }, `Logs of ${s.station_id}`));
   }
@@ -545,10 +573,12 @@
           el('span', { class: 'when', title: e.ts }, clock(e.ts)),
           chip(e.outcome.toLowerCase(), OUTCOME_CLS[e.outcome] || ''),
           e.ws_id ? el('span', { class: 'mono ws' }, e.ws_id) : null,
+          e.source_ip ? el('span', { class: 'mono faint small', title: 'from where' }, e.source_ip) : null,
           el('span', { class: 'msg' }, e.message || e.action),
           el('span', { class: 'faint small cat' }, e.category)),
         el('dl', { class: 'facts small' },
           [['Action', e.action], ['Category', e.category], ['By', `${e.actor_type}${e.actor_id ? ` ${e.actor_id}` : ''}`],
+            ...(e.source_ip ? [['From (IP)', e.source_ip]] : []),
             ['Entry', `#${e.audit_id}`]].concat(details).flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, String(v))]))));
   }
   function renderLogList(list, entries, emptyText) {
@@ -567,8 +597,24 @@
     const alerts = result.body?.alerts || [];
     const readings = result.body?.readings || [];
     const held = result.body?.held_stations || [];
+    const office = result.body?.office || null;
+    const officeLine = !office
+      ? el('div', { class: 'warn-line' }, 'WM_W (the weather office) has not reported yet.')
+      : !office.connected
+        ? el('div', { class: 'alert-line' }, `WM_W (the weather office) is not reporting (last seen ${when(office.last_seen)}). Active alerts stay in force.`)
+        : office.openweather === 'down'
+          ? el('div', { class: 'alert-line' }, office.message || 'Unable to access the weather. Connection to OpenWeather not available.')
+          : null;
+    const prevOffice = state.weatherOffice;
+    state.weatherOffice = office ? `${office.connected}|${office.openweather}` : 'none';
+    if (prevOffice && prevOffice !== state.weatherOffice && office && office.connected && office.openweather === 'ok'
+        && (prevOffice.endsWith('|down') || prevOffice.startsWith('false'))) {
+      toast('Connection to OpenWeather restored.', 'ok');
+    }
     const intro = el('p', {}, alerts.length ? chip(`${alerts.length} active alert(s)`, 'bad') : chip('no active alerts', 'ok'),
-      ' ', held.length ? chip(`${held.length} station(s) held: ${held.join(', ')}`, 'warn') : null);
+      ' ', held.length ? chip(`${held.length} station(s) held: ${held.join(', ')}`, 'warn') : null,
+      ' ', office ? chip(office.connected ? `OpenWeather: ${office.openweather}` : 'WM_W: not reporting',
+        office.connected && office.openweather === 'ok' ? 'ok' : 'bad') : null);
     const alertTable = alerts.length ? el('div', { class: 'table-wrap' }, el('table', {},
       el('thead', {}, el('tr', {}, ...['Location', 'Reason', 'Temp °C', 'Conditions', 'Raised', 'Stations held'].map((h) => el('th', {}, h)))),
       el('tbody', {}, ...alerts.map((a) => el('tr', {},
@@ -585,9 +631,10 @@
         el('td', {}, num(r.temperature_c)),
         el('td', {}, dash(r.conditions)),
         el('td', {}, r.bad ? chip(`alert: ${r.reason || 'bad weather'}`, 'bad') : chip('OK', 'ok')),
-        el('td', { title: r.updated_at }, when(r.updated_at))))
+        el('td', { title: r.observed_at || r.updated_at }, when(r.observed_at || r.updated_at),
+          r.stale ? el('span', {}, ' ', chip('stale', 'warn')) : null)))
         : [el('tr', {}, el('td', { colspan: '5', class: 'empty' }, 'No reading yet: WM_W sends one per city every 4 s.'))]))));
-    box.replaceChildren(intro,
+    box.replaceChildren(officeLine, intro,
       alerts.length ? el('h4', {}, 'Active WM_W alerts') : null, alertTable,
       el('h4', {}, 'Latest readings (OpenWeather, via WM_W)'), readingTable,
       el('p', { class: 'faint small' }, 'A station in an alert location finishes any irrigation in progress normally, then stays out of service until WM_W cancels the alert.'));
@@ -695,7 +742,10 @@
     refresh();
   });
 
+  let wasDown = false;
   function setLive(ok, message) {
+    if (ok && wasDown) toast('API_Central reachable again', 'ok', 'Live data restored.');
+    wasDown = !ok;
     $('live').className = `live ${ok ? 'on' : 'down'}`;
     $('live').textContent = ok ? 'Live' : 'Offline';
     $('banner').hidden = ok;
@@ -724,7 +774,7 @@
     try {
       const calls = [api('summary')];
       if (view === 'overview') calls.push(api('stations'), api('events?limit=8'));
-      if (view === 'stations') calls.push(api('stations'));
+      if (view === 'stations') calls.push(api('stations'), api('security'));
       if (view === 'irrigations') calls.push(api('irrigations?scope=all&limit=100'));
       if (view === 'operators') calls.push(api('operators'));
       if (view === 'weather') calls.push(api('weather'));
@@ -733,9 +783,10 @@
       const failed = [summary, ...rest].find((r) => !r.ok && !(view === 'weather' && r.status === 404));
       if (failed) {
         const reason = failed.body?.error || `HTTP ${failed.status}`;
-        setLive(false, reason === 'api_central_unreachable'
-          ? 'WM_Central (API_Central) is unreachable. Showing the last data received.'
-          : `API_Central refused the request (${reason}).`);
+        setLive(false, {
+          api_central_unreachable: 'Unable to connect to WM_Central: API_Central is unreachable. Showing the last data received.',
+          api_central_stopped: 'API_Central is stopped (by the Central admin). Irrigation keeps running; showing the last data received.',
+        }[reason] || `API_Central refused the request (${reason}).`);
         return;
       }
       if (view === 'overview') {
@@ -744,7 +795,7 @@
       } else {
         renderTiles(summary.body);
       }
-      if (view === 'stations') renderStations(rest[0].body.stations || []);
+      if (view === 'stations') { renderStations(rest[0].body.stations || []); renderSecurity(rest[1]); }
       if (view === 'irrigations') renderIrrigations(rest[0].body);
       if (view === 'operators') renderOperators(rest[0].body.operators || []);
       if (view === 'weather') renderWeather(rest[0]);

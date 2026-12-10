@@ -12,7 +12,7 @@ from .api_client import ApiCentralClient
 from .cities import CityList
 from .config import parse_args
 from .office import WeatherOffice
-from .openweather import OpenWeatherClient
+from .openweather import ApiKeySource, OpenWeatherClient
 
 LOGGER = logging.getLogger("wm_w")
 
@@ -24,6 +24,7 @@ WM_W weather office
   4. Remove a city
   5. Reload the cities file now
   6. Status
+  7. Set the OpenWeather API key (saved to the key file, used from the next check)
   0. Quit"""
 
 
@@ -89,6 +90,14 @@ def run_menu(office: WeatherOffice, stop: threading.Event, read=input, write=pri
                 office.wake()
             elif choice == "6":
                 write(format_status(office))
+            elif choice == "7":
+                source = getattr(office, "key_source", None)
+                if source is None:
+                    write("  The API key cannot be changed here")
+                else:
+                    source.set(read("New OpenWeather API key: "))
+                    write(f"  API key saved to {source.path}; used from the next check (no restart)")
+                    office.wake()
             elif choice in {"0", "q", "quit", "exit"}:
                 return
             else:
@@ -133,9 +142,16 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     config = parse_args(argv)
     cities = CityList(config.cities_file)
-    office = WeatherOffice(cities, OpenWeatherClient(config.openweather_key, config.openweather_url),
+    key_source = ApiKeySource(config.api_key_file)
+    if not key_source.get():
+        LOGGER.error("No OpenWeather API key yet: set OPENWEATHER_API_KEY or write it to %s "
+                     "(menu option 7); the file is re-read automatically", config.api_key_file)
+    else:
+        LOGGER.info("OpenWeather API key from %s (edit the file at any time; no restart needed)", key_source.source)
+    office = WeatherOffice(cities, OpenWeatherClient(key_source, config.openweather_url),
                            ApiCentralClient(config.api_central_url, config.weather_token, ca_file=config.ca_cert),
                            interval=config.interval)
+    office.key_source = key_source
     LOGGER.info("WM_W started: API_Central %s, cities file %s (%s), checking every %g s",
                 config.api_central_url, config.cities_file, ", ".join(cities.names()) or "no city yet", config.interval)
     stop = threading.Event()

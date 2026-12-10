@@ -59,6 +59,15 @@
         <span class="faint small">Only stations registered in WM_Registry are listed.</span>
         <div class="bulk-host admin-only" data-bulk-host></div>
       </div>
+      <section class="card security-bar" aria-label="Security settings">
+        <strong>WM_Registry tokens</strong>
+        <span id="token-ttl" class="muted">lifetime –</span>
+        <span id="services-state" class="faint small"></span>
+        <form id="ttl-form" class="admin-only security-bar">
+          <label class="field small">New lifetime (s) <input id="ttl-input" type="number" min="1" max="604800" step="1" required></label>
+          <button class="btn sm" type="submit">Set lifetime</button>
+        </form>
+      </section>
       <div class="station-grid" id="stations"></div>
     </section>
 
