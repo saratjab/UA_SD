@@ -17,6 +17,7 @@ from WM_WS.WM_WS_E.flow_meter import FlowMeter
 from WM_WS.WM_WS_E.irrigation import IrrigationController
 from WM_WS.WM_WS_E.valve import SolenoidValve
 from WM_WS.WM_WS_M.central_client import CentralClient
+from tests.pki import client_context, openssl_available, server_context
 from WM_WS.WM_WS_M.config import MonitorConfig, parse_args as parse_monitor_args
 from WM_WS.WM_WS_M.monitor import WateringStationMonitor
 from WM_WS.WM_WS_M.ws_e_server import EngineServer
@@ -31,15 +32,16 @@ def wait_until(predicate: object, timeout: float = 3.0) -> bool:
     return bool(predicate())
 
 
+@unittest.skipUnless(openssl_available(), "openssl is needed to build the test PKI")
 class WMWSIntegrationTests(unittest.TestCase):
-    """Real Central socket service, Monitor, and Engine; no Engine doubles."""
-
     def setUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
         self.db = Database(str(Path(self.tempdir.name) / "central.db"))
         self.db.initialize()
         self.state = StateManager(self.db)
-        self.central = CentralSocketServer("127.0.0.1", 0, self.state)
+        self.server_tls = server_context()
+        self.credential = self.db.registry_register("WS_INT", "Integration Garden", iterations=1000).token.token
+        self.central = CentralSocketServer("127.0.0.1", 0, self.state, ssl_context=self.server_tls)
         self.central.start()
 
         self.engine_server = EngineServer("127.0.0.1", 0, "WS_INT", hello_timeout=0.2)
@@ -58,7 +60,8 @@ class WMWSIntegrationTests(unittest.TestCase):
         )
         self.monitor = WateringStationMonitor(
             config,
-            CentralClient(config.central_host, config.central_port, config.ws_id, config.location),
+            CentralClient(config.central_host, config.central_port, config.ws_id, config.location,
+                          ssl_context=client_context(), credential_provider=lambda: self.credential),
             self.engine_server,
         )
         self.monitor_thread = threading.Thread(target=self.monitor.run, daemon=True)
@@ -92,6 +95,15 @@ class WMWSIntegrationTests(unittest.TestCase):
         self.db.close()
         self.tempdir.cleanup()
 
+    def test_engine_receives_the_station_key_through_the_monitor(self) -> None:
+        self.assertTrue(wait_until(lambda: self.engine.keyring.version == 1, 5))
+        central_key = self.db.current_station_key("WS_INT")
+        self.assertEqual(self.engine.keyring.current("WS_INT"), central_key)
+        self.state.restore_keys("WS_INT")
+        self.assertTrue(wait_until(lambda: self.engine.keyring.version is None, 5))
+        self.monitor.authenticate_now()
+        self.assertTrue(wait_until(lambda: self.engine.keyring.version == 2, 5))
+
     def test_fault_lifecycle_and_engine_reconnection(self) -> None:
         self.assertTrue(wait_until(lambda: self.state.status_of("WS_INT") is StationStatus.AVAILABLE))
         view = self.state.snapshot()[0]
@@ -124,7 +136,7 @@ class WMWSIntegrationTests(unittest.TestCase):
         self.central.stop()
         self.assertTrue(wait_until(lambda: self.state.status_of("WS_INT") is StationStatus.DISCONNECTED))
 
-        self.central = CentralSocketServer("127.0.0.1", central_port, self.state)
+        self.central = CentralSocketServer("127.0.0.1", central_port, self.state, ssl_context=self.server_tls)
         self.central.start()
 
         self.assertTrue(wait_until(lambda: self.state.status_of("WS_INT") is StationStatus.AVAILABLE))

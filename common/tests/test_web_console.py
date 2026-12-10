@@ -87,7 +87,7 @@ class ConsoleServerTests(unittest.TestCase):
 
     def test_every_page_loads_only_local_scripts_and_never_uses_inner_html(self) -> None:
         from common.web_console import WEB_DIR
-        for page in ("central", "fo", "engine", "monitor"):
+        for page in ("fo", "engine", "monitor"):
             with self.subTest(page=page):
                 html = render_page(page, {"title": "t"})
                 self.assertIn(f'src="static/{page}.js"', html)

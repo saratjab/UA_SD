@@ -3,10 +3,11 @@ from __future__ import annotations
 import logging
 import select
 import socket
+import ssl
 from types import TracebackType
-from typing import Any
+from typing import Any, Callable
 
-from common import protocol
+from common import messages, protocol, security
 from common.event_panel import feed
 
 
@@ -15,11 +16,36 @@ LOGGER = logging.getLogger(__name__)
 
 HEARTBEAT_REPLY_TIMEOUT = 2.0
 
+PERMANENT_AUTH_FAILURES = frozenset({"not_registered", "bad_proof", "invalid_ws_id", "no_credential",
+                                     "keys_revoked", "token_expired", "no_token"})
+
+AUTH_FAILURE_TEXT = {
+    "not_registered": "WM_Central denied: station not registered in WM_Registry",
+    "token_expired": "WM_Central denied: the WM_Registry token has expired; request a new token (menu option 5)",
+    "no_token": "WM_Central denied: no WM_Registry token; request a new token (menu option 5)",
+    "bad_proof": "WM_Central denied: wrong token",
+    "keys_revoked": "WM_Central denied: the encryption keys were restored; authenticate again (menu option 3)",
+    "too_many_attempts": "WM_Central denied: too many failed attempts, station locked for a few minutes",
+}
+
+
+def describe_auth_failure(reason: str | None) -> str | None:
+    if reason is None:
+        return None
+    return AUTH_FAILURE_TEXT.get(reason, f"WM_Central denied authentication ({reason})")
+
 
 class CentralClient:
     def __init__(self, host: str, port: int, ws_id: str, location: str = "", timeout: float = 3.0,
-                 heartbeat_timeout: float = HEARTBEAT_REPLY_TIMEOUT) -> None:
+                 heartbeat_timeout: float = HEARTBEAT_REPLY_TIMEOUT, *,
+                 ssl_context: ssl.SSLContext | None = None,
+                 credential_provider: Callable[[], str | None] | None = None) -> None:
         self.host = host
+        self.ssl_context = ssl_context
+        self.credential_provider = credential_provider or (lambda: None)
+        self.last_auth_failure: str | None = None
+        self.station_key: tuple[int, str] | None = None
+        self.renew_key = False
         self.port = port
         self.ws_id = ws_id
         self.location = location
@@ -27,14 +53,22 @@ class CentralClient:
         self.heartbeat_timeout = heartbeat_timeout
         self.sock: socket.socket | None = None
         self._heartbeat_sequence = 0
-        # None = not tried yet on this session; False = this Central predates
-        # WS_HEARTBEAT, so fall back to the passive socket check.
         self.heartbeat_supported: bool | None = None
+        self.crypto_error: str | None = None
 
     def connect(self) -> None:
         LOGGER.info("Connecting to WM_Central at %s:%s", self.host, self.port)
-        self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
-        LOGGER.info("Connected to WM_Central")
+        raw = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        if self.ssl_context is None:
+            self.sock = raw
+            LOGGER.info("Connected to WM_Central (PLAINTEXT - development only)")
+            return
+        try:
+            self.sock = self.ssl_context.wrap_socket(raw, server_hostname=self.host)
+        except BaseException:
+            raw.close()
+            raise
+        LOGGER.info("Connected to WM_Central over %s", self.sock.version())
 
     def close(self) -> None:
         self.heartbeat_supported = None
@@ -56,52 +90,106 @@ class CentralClient:
 
     def register(self) -> bool:
         sock = self._require_socket()
-        protocol.send_message(sock, protocol.register_ws_message(self.ws_id, self.location))
-        feed().record("OUT", "WM_Central", "REGISTER_WS", ws_id=self.ws_id, detail=self.location)
-        response = protocol.receive_message(sock)
-        response_type = response.get("type")
-        feed().record("IN", "WM_Central", str(response_type), ws_id=self.ws_id,
-                      detail=response.get("reason", ""))
-
-        if response_type == "REGISTER_ACK" and response.get("ws_id") == self.ws_id:
-            LOGGER.info("WM_WS_M registered with WM_Central as %s", self.ws_id)
-            return True
-
-        if response_type == "REGISTER_NACK":
-            LOGGER.error("WM_Central rejected registration: %s", response.get("reason", "unknown"))
+        credential = self.credential_provider()
+        protocol.send_message(sock, protocol.auth_hello_message(self.ws_id, renew_key=self.renew_key))
+        feed().record("OUT", "WM_Central", "AUTH_HELLO", ws_id=self.ws_id,
+                      detail="asking for new keys" if self.renew_key else "")
+        challenge = protocol.receive_message(sock)
+        if challenge.get("type") != protocol.AUTH_CHALLENGE:
+            return self._auth_failed(challenge)
+        if not credential:
+            self.last_auth_failure = "no_token"
+            LOGGER.error("WS %s has no WM_Registry token: register it first (menu option 1) "
+                         "or request a new token (menu option 5)", self.ws_id)
+            feed().record("LOCAL", "WM_Registry", "NO_TOKEN", ws_id=self.ws_id,
+                          detail=describe_auth_failure("no_token"))
             return False
+        nonce, salt, iterations = challenge.get("nonce"), challenge.get("salt"), challenge.get("iterations")
+        if (not isinstance(nonce, str) or not isinstance(salt, str) or not isinstance(iterations, int)
+                or challenge.get("ws_id") != self.ws_id):
+            LOGGER.error("Malformed AUTH_CHALLENGE from WM_Central: %s", challenge)
+            self.last_auth_failure = "malformed_challenge"
+            return False
+        try:
+            proof = security.proof_from_credential(credential, salt, iterations, self.ws_id, nonce)
+        except ValueError as exc:
+            LOGGER.error("Cannot answer the AUTH_CHALLENGE: %s", exc)
+            self.last_auth_failure = "malformed_challenge"
+            return False
+        protocol.send_message(sock, protocol.auth_response_message(self.ws_id, proof))
+        feed().record("OUT", "WM_Central", "AUTH_RESPONSE", ws_id=self.ws_id, detail="HMAC proof (no secret sent)")
+        response = protocol.receive_message(sock)
+        if response.get("type") == protocol.AUTH_OK and response.get("ws_id") == self.ws_id:
+            key, key_version = response.get("key"), response.get("key_version")
+            if not isinstance(key, str) or not isinstance(key_version, int) or isinstance(key_version, bool):
+                LOGGER.error("AUTH_OK from WM_Central carries no encryption key")
+                self.last_auth_failure = "missing_key"
+                return False
+            self.last_auth_failure = None
+            self.renew_key = False
+            if self.station_key is None or self.station_key[0] != key_version:
+                LOGGER.info("Received encryption key v%d (%s) for WS %s", key_version,
+                            response.get("cipher", "AES-256-GCM"), self.ws_id)
+            self.station_key = (key_version, key)
+            location = response.get("location") or ""
+            if location:
+                self.location = str(location)
+            feed().record("IN", "WM_Central", "AUTH_OK", ws_id=self.ws_id,
+                          detail=f"{location}; encryption key v{key_version}")
+            LOGGER.info("WM_WS_M authenticated with WM_Central as %s", self.ws_id)
+            return True
+        return self._auth_failed(response)
 
-        LOGGER.error("Unexpected registration response from WM_Central: %s", response)
+    def _auth_failed(self, response: dict[str, Any]) -> bool:
+        reason = str(response.get("reason") or response.get("type") or "unknown")
+        self.last_auth_failure = reason
+        if reason in PERMANENT_AUTH_FAILURES:
+            if self.station_key is not None:
+                LOGGER.warning("Encryption key v%d of WS %s is no longer valid (%s)",
+                               self.station_key[0], self.ws_id, reason)
+            self.station_key = None
+        feed().record("IN", "WM_Central", str(response.get("type")), ws_id=self.ws_id,
+                      detail=describe_auth_failure(reason) or reason)
+        LOGGER.error("WM_Central rejected authentication of %s: %s (%s)", self.ws_id, reason,
+                     describe_auth_failure(reason))
         return False
 
-    def check_connection(self) -> bool:
-        """Check the persistent Central session without sending a protocol frame.
+    @property
+    def auth_blocked(self) -> bool:
+        return self.last_auth_failure in PERMANENT_AUTH_FAILURES
 
-        Central is request/response only, so a zero-time readiness check followed
-        by MSG_PEEK detects a closed peer without consuming any application data.
-        """
+    def check_connection(self) -> bool:
         sock = self._require_socket()
         try:
             readable, _, exceptional = select.select([sock], [], [sock], 0)
             if exceptional:
                 raise protocol.ConnectionClosedError("WM_Central socket failed")
-            if readable and sock.recv(1, socket.MSG_PEEK) == b"":
+            if readable and isinstance(sock, ssl.SSLSocket):
+                self._check_tls_readable(sock)
+            elif readable and sock.recv(1, socket.MSG_PEEK) == b"":
                 raise protocol.ConnectionClosedError("WM_Central closed the Monitor session")
         except (OSError, ValueError) as exc:
             raise protocol.ConnectionClosedError(f"WM_Central socket is unavailable: {exc}") from exc
         return True
 
-    def heartbeat(self) -> bool:
-        """Send one life message and wait for Central's HEARTBEAT_ACK.
+    @staticmethod
+    def _check_tls_readable(sock: ssl.SSLSocket) -> None:
+        previous_timeout = sock.gettimeout()
+        sock.setblocking(False)
+        try:
+            data = sock.recv(1)
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+            return
+        finally:
+            sock.settimeout(previous_timeout)
+        if data == b"":
+            raise protocol.ConnectionClosedError("WM_Central closed the Monitor session")
+        raise protocol.ConnectionClosedError("unexpected unsolicited data from WM_Central")
 
-        This is what tells both sides the link is alive: Central marks the WS
-        Disconnected when heartbeats stop, and a missing ACK (Central crashed,
-        or a proxy kept a dead connection open) raises ConnectionClosedError so
-        the Monitor reconnects and logs the outage.
-        """
+    def heartbeat(self) -> bool:
         self.check_connection()
         if self.heartbeat_supported is False:
-            return True  # older Central: the passive check above is all we can do
+            return True  
         sock = self._require_socket()
         self._heartbeat_sequence += 1
         sequence = self._heartbeat_sequence
@@ -121,8 +209,6 @@ class CentralClient:
             except OSError:
                 pass
         if response.get("type") == protocol.NACK and response.get("reason") == "unknown_type":
-            # Central answered, so it is alive; it just does not know WS_HEARTBEAT
-            # yet (not redeployed). Never drop a working session for that.
             self.heartbeat_supported = False
             LOGGER.warning("WM_Central does not support WS_HEARTBEAT (older version); "
                            "using the passive connection check instead")
@@ -130,7 +216,22 @@ class CentralClient:
         if response.get("type") != protocol.HEARTBEAT_ACK or response.get("sequence") != sequence:
             raise protocol.ConnectionClosedError(f"unexpected heartbeat reply from WM_Central: {response}")
         self.heartbeat_supported = True
+        self._note_crypto(response.get("crypto_error"))
         return True
+
+    def _note_crypto(self, reason: Any) -> None:
+        reason = reason if isinstance(reason, str) and reason else None
+        if reason == self.crypto_error:
+            return
+        self.crypto_error = reason
+        if reason:
+            LOGGER.error("%s (WM_Central reports: %s)", messages.UNINTELLIGIBLE_WITH_CENTRAL, reason)
+            feed().record("IN", "WM_Central", "UNINTELLIGIBLE_MESSAGES", ws_id=self.ws_id,
+                          detail=f"{messages.UNINTELLIGIBLE_WITH_CENTRAL} ({reason})")
+        else:
+            LOGGER.warning("%s", messages.INTELLIGIBLE_WITH_CENTRAL)
+            feed().record("IN", "WM_Central", "MESSAGES_READABLE_AGAIN", ws_id=self.ws_id,
+                          detail=messages.INTELLIGIBLE_WITH_CENTRAL)
 
     def report_fault(self, fault: str, details: str, timestamp: str) -> bool:
         sock = self._require_socket()

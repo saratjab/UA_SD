@@ -20,7 +20,7 @@ from WM_Central.kafka_service import CentralKafkaService
 from WM_Central.socket_server import CentralSocketServer
 from WM_Central.state_manager import StateManager
 
-from .helpers import DatabaseTestCase
+from .helpers import DatabaseTestCase, connect_station
 
 
 class FakePublisher:
@@ -45,8 +45,8 @@ class CentralAdminApiTests(DatabaseTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.state = StateManager(self.db)
-        self.state.register("WS_001", "North", object())
-        self.state.register("WS_002", "South", object())
+        connect_station(self.state, "WS_001", "North", object())
+        connect_station(self.state, "WS_002", "South", object())
         self.publisher = FakePublisher()
         self.service = CentralKafkaService(self.db, self.state, self.publisher)
         self.server = CentralAdminServer("127.0.0.1", 0, "very-secret-test-token", self.state, self.service)
@@ -87,6 +87,26 @@ class CentralAdminApiTests(DatabaseTestCase):
     def post(self, body: dict, *, key: str | None = None) -> tuple[int, dict]:
         return self.call("POST", "/v1/control", body, idempotency_key=key or str(uuid4()))
 
+    def test_restore_keys_revokes_the_key_and_reports_key_state(self) -> None:
+        self.db.issue_station_key("WS_001")
+        code, body = self.call("GET", "/v1/stations")
+        row = next(r for r in body["stations"] if r["station_id"] == "WS_001")
+        self.assertEqual(row["key"]["state"], "ACTIVE")
+        self.assertEqual(set(row["key"]), {"state", "key_version", "issued_at", "revoked_at", "tampered_at_central"}) 
+        code, body = self.post({"action": "restore_keys", "station_id": "WS_001"})
+        self.assertEqual((code, body["results"][0]["revoked_key_version"]), (200, 1))
+        self.assertEqual(self.db.station_key_info("WS_001")["state"], "REVOKED")
+        code, _ = self.post({"action": "restore_keys", "station_id": "WS_001"})
+        self.assertEqual(code, 409)
+        code, _ = self.post({"action": "restore_keys", "station_id": "all"})
+        self.assertEqual(code, 409)  
+        self.db.issue_station_key("WS_001", renew=True)
+        code, body = self.post({"action": "restore_keys", "station_id": "all"})
+        self.assertEqual(code, 200, body)
+        restored = [r for r in body["results"] if r["accepted"]]
+        self.assertEqual([(r["station_id"], r["revoked_key_version"]) for r in restored], [("WS_001", 2)])
+        self.assertTrue(all(r["reason"] == "NO_ACTIVE_KEY" for r in body["results"] if not r["accepted"]))
+
     def test_missing_and_invalid_credentials_are_rejected_without_reflection(self) -> None:
         with self.assertLogs("wm_central.admin_api", level="INFO") as captured:
             for token in (None, "wrong-secret"):
@@ -112,32 +132,17 @@ class CentralAdminApiTests(DatabaseTestCase):
         code, _ = self.call("GET", "/v1/stations", forwarded_proto="https")
         self.assertEqual(code, 200)
 
-    def test_live_panel_page_is_public_but_its_events_require_the_token(self) -> None:
+    def test_release1_panel_is_gone_but_events_still_require_the_token(self) -> None:
         from common.event_panel import reset_feed
         feed = reset_feed()
         feed.record("IN", "WM_FO OP_001", "ACTIVATION_REQUEST", ws_id="WS_001", request_id="r1")
-        with urlopen(self.base_url + "/panel", timeout=3) as response:
-            page = response.read().decode()
-            self.assertIn("text/html", response.headers["Content-Type"])
-        self.assertIn('"requiresToken": true', page)
-        self.assertNotIn("very-secret-test-token", page)
+        for path in ("/panel", "/static/central.js", "/static/console.css", "/v1/stream"):
+            with self.subTest(path=path):
+                self.assertEqual(self.call("GET", path)[0], 404)
         self.assertEqual(self.call("GET", "/v1/events", token=None)[0], 401)
         code, body = self.call("GET", "/v1/events?after=0")
         self.assertEqual(code, 200)
         self.assertEqual([e["event"] for e in body["events"]], ["ACTIVATION_REQUEST"])
-        self.assertEqual(self.call("GET", f"/v1/events?after={body['last']}")[1]["events"], [])
-
-    def test_console_assets_are_public_and_never_contain_data(self) -> None:
-        with urlopen(self.base_url + "/static/central.js", timeout=3) as response:
-            self.assertIn("javascript", response.headers["Content-Type"])
-            self.assertIn("default-src 'self'", response.headers["Content-Security-Policy"])
-            script = response.read().decode()
-        self.assertNotIn("innerHTML", script)
-        for path in ("/static/../admin_api.py", "/static/missing.js", "/static/central.html"):
-            with self.subTest(path=path):
-                with self.assertRaises(HTTPError) as caught:
-                    urlopen(self.base_url + path, timeout=3)
-                self.assertEqual(caught.exception.code, 404)
 
     def test_console_read_endpoints_require_the_token(self) -> None:
         for path in ("/v1/overview", "/v1/irrigations", "/v1/stations"):
@@ -177,20 +182,6 @@ class CentralAdminApiTests(DatabaseTestCase):
         self.assertEqual(station["irrigation"]["request_id"], live_id)
         self.assertEqual(set(self.call("GET", "/v1/irrigations?scope=live")[1]), {"live"})
         self.assertEqual(self.call("GET", "/v1/irrigations?scope=bogus")[0], 400)
-
-    def test_live_stream_requires_the_token_and_pushes_central_state(self) -> None:
-        self.assertEqual(self.call("GET", "/v1/stream", token=None)[0], 401)
-        request = Request(self.base_url + "/v1/stream",
-                          headers={"Authorization": "Bearer very-secret-test-token"})
-        with urlopen(request, timeout=3) as response:
-            self.assertIn("text/event-stream", response.headers["Content-Type"])
-            raw = b""
-            while b"event: state" not in raw:
-                raw += response.read1(65536)
-        state_block = raw.split(b"event: state\ndata: ", 1)[1].split(b"\n\n", 1)[0]
-        state = json.loads(state_block)
-        self.assertEqual([row["station_id"] for row in state["stations"]], ["WS_001", "WS_002"])
-        self.assertEqual(set(state), {"overview", "stations", "irrigations"})
 
     def test_operator_list_endpoint_is_gone(self) -> None:
         code, _body = self.call("GET", "/v1/operators")
@@ -317,7 +308,7 @@ class CentralAdminApiTests(DatabaseTestCase):
                        if topic == WS_COMMANDS and message["request_id"] == volume_record.request_id)
         self.assertEqual(command["payload"], {"target_volume_liters": 2.5})
 
-        self.state.register("WS_003", "East", object())
+        connect_station(self.state, "WS_003", "East", object())
         code, manual = self.post({"action": "start", "station_id": "WS_003"})
         self.assertEqual(code, 200)
         manual_record = self.db.get_irrigation(manual["results"][0]["request_id"])
@@ -331,7 +322,11 @@ class CentralAdminApiTests(DatabaseTestCase):
         self.state.disconnect("WS_002", self.state._connections["WS_002"])
         code, response = self.post({"action": "start", "station_id": "all", "duration_seconds": 5})
         self.assertEqual(code, 200)
-        self.assertEqual([row["station_id"] for row in response["results"]], ["WS_001"])
+        started = [row["station_id"] for row in response["results"] if row["status"] == "AUTHORIZED"]
+        self.assertEqual(started, ["WS_001"])
+        skipped = [(row["station_id"], row["reason"]) for row in response["results"] if row["status"] == "SKIPPED"]
+        self.assertEqual(skipped, [("WS_002", "DISCONNECTED")])
+        self.assertEqual(set(self.db.live_irrigations()), {"WS_001"})
 
     def test_stop_active_irrigation_uses_matching_request_id(self) -> None:
         code, started = self.post({"action": "start", "station_id": "WS_001", "duration_seconds": 60})
@@ -431,7 +426,7 @@ class CentralAdminApiTests(DatabaseTestCase):
         fake_server.stop.assert_called_once()
         fake_admin_ctor.assert_called_once_with(
             "0.0.0.0", 8080, "secret-test-token", fake_state, fake_service,
-            require_forwarded_https=True,
+            require_forwarded_https=True, read_token=None, weather_token=None, services=mock.ANY,
         )
         fake_admin_ctor.return_value.start.assert_called_once()
         fake_admin_ctor.return_value.stop.assert_called_once()

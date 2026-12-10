@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+from common import messages
+
 import logging
 import socket
 import threading
 import time
 from datetime import datetime, timezone
+from typing import Any
 
 from common import protocol
 from common.event_panel import feed
+from common.message_crypto import SingleStationKeyring
+from common.security import b64d
 
 from .config import EngineConfig
 from .flow_meter import FlowMeter
@@ -36,12 +41,17 @@ class WateringStationEngine:
         )
         self.failed = False
         self.blocked = False
+        self.weather_hold: str | None = None
         self.central_reachable = True
         self.central_session: int | None = None
         self.central_down_since: str | None = None
         self._central_down_monotonic: float | None = None
         self.central_outages: list[dict[str, object]] = []
         self._outage_lock = threading.Lock()
+        self.keyring = SingleStationKeyring(lambda: self.config.ws_id)
+        self.key_store: Any = None          
+        self.crypto_error: str | None = None 
+        self.central_crypto_error: str | None = None 
         self.monitor_socket: socket.socket | None = None
         self._monitor_ready = threading.Event()
         self._stop_event = threading.Event()
@@ -57,7 +67,6 @@ class WateringStationEngine:
         return self._monitor_ready.is_set()
 
     def wait_until_monitor_ready(self, timeout: float | None = None) -> bool:
-        """Block until a Monitor accepted this Engine (and assigned its WS ID)."""
         deadline = None if timeout is None else time.monotonic() + timeout
         while not self._stop_event.is_set():
             remaining = 0.2 if deadline is None else min(0.2, deadline - time.monotonic())
@@ -79,8 +88,6 @@ class WateringStationEngine:
     def close(self) -> None:
         self._stop_event.set()
         self._monitor_ready.clear()
-        # The Engine process is going away: report it as an Engine fault, not a
-        # manual stop, so Central and the FO see why the watering ended.
         self.irrigation.emergency_stop(reason="engine_error")
         if self.monitor_socket is not None:
             self.monitor_socket.close()
@@ -172,6 +179,8 @@ class WateringStationEngine:
             return protocol.nack_message("invalid_sequence")
 
         LOGGER.info("HEALTH_CHECK received")
+        self._apply_station_key(message)
+        self._note_central_crypto(message.get("crypto_error"))
         session = message.get("central_session")
         down_since = message.get("central_down_since")
         self._apply_central_link(message.get("central_connected", True) is not False,
@@ -185,6 +194,8 @@ class WateringStationEngine:
                 "sequence": sequence,
                 "status": "KO",
                 "reason": "simulated_failure",
+                "key_version": self.keyring.version,
+                **({"crypto_error": self.crypto_error} if self.crypto_error else {}),
             }
 
         LOGGER.info("HEALTH_OK sent")
@@ -193,15 +204,61 @@ class WateringStationEngine:
             "ws_id": self.config.ws_id,
             "sequence": sequence,
             "status": "OK",
+            "key_version": self.keyring.version,
+            **({"crypto_error": self.crypto_error} if self.crypto_error else {}),
         }
+
+    def _apply_station_key(self, message: dict[str, object]) -> None:
+        key, version = message.get("key"), message.get("key_version")
+        if isinstance(key, str) and isinstance(version, int) and not isinstance(version, bool):
+            try:
+                self.keyring.set(version, b64d(key))
+            except ValueError as exc:
+                LOGGER.error("Invalid encryption key from the Monitor: %s", exc)
+                return
+            if self.key_store is not None:
+                self.key_store.agreed(version, b64d(key))
+            LOGGER.info("Encryption key v%d received from the Monitor; Kafka messages with WM_Central "
+                        "are now sealed with AES-256-GCM", version)
+            feed().record("IN", "WM_WS_M", "STATION_KEY", ws_id=self.config.ws_id,
+                          detail=f"AES-256-GCM key v{version} for the Kafka channel with WM_Central")
+        elif message.get("key_revoked") is True and self.keyring.version is not None:
+            LOGGER.warning("Encryption key v%s revoked by WM_Central; messages to Central wait until "
+                           "the Monitor authenticates again", self.keyring.version)
+            feed().record("IN", "WM_WS_M", "STATION_KEY_REVOKED", ws_id=self.config.ws_id,
+                          detail=f"key v{self.keyring.version} dropped; events wait for a new key")
+            self.keyring.clear()
+            if self.key_store is not None:
+                self.key_store.cleared()
+
+    def set_crypto_error(self, reason: str | None) -> None:
+        if reason == self.crypto_error:
+            return
+        self.crypto_error = reason
+        if reason:
+            LOGGER.error("%s (command from WM_Central rejected: %s)", messages.UNINTELLIGIBLE_WITH_CENTRAL, reason)
+            feed().record("IN", "WM_Central", "UNINTELLIGIBLE_MESSAGES", ws_id=self.config.ws_id,
+                          detail=f"{messages.UNINTELLIGIBLE_WITH_CENTRAL} ({reason})")
+        else:
+            LOGGER.warning("%s", messages.INTELLIGIBLE_WITH_CENTRAL)
+            feed().record("IN", "WM_Central", "MESSAGES_READABLE_AGAIN", ws_id=self.config.ws_id,
+                          detail=messages.INTELLIGIBLE_WITH_CENTRAL)
+
+    def _note_central_crypto(self, reason: object) -> None:
+        reason = reason if isinstance(reason, str) and reason else None
+        if reason == self.central_crypto_error:
+            return
+        self.central_crypto_error = reason
+        if reason:
+            LOGGER.error("%s (WM_Central cannot decrypt this station's events: %s)",
+                         messages.UNINTELLIGIBLE_WITH_CENTRAL, reason)
+            feed().record("IN", "WM_WS_M", "UNINTELLIGIBLE_MESSAGES", ws_id=self.config.ws_id,
+                          detail=f"{messages.UNINTELLIGIBLE_WITH_CENTRAL} (WM_Central: {reason})")
+        else:
+            LOGGER.warning("WM_Central reads this station's events again (keys match)")
 
     def _apply_central_link(self, connected: bool, *, session: int | None = None,
                             down_since: str | None = None) -> None:
-        """Track the Central link as reported by the Monitor and log every change.
-
-        The log keeps a trace of each outage (lost, back, how long), so after
-        Central is restored the station still shows that Central was down.
-        """
         previous_session = self.central_session
         if session is not None:
             self.central_session = session
@@ -209,7 +266,6 @@ class WateringStationEngine:
             if not self.central_reachable:
                 self._finish_outage()
             elif previous_session is not None and session is not None and session != previous_session:
-                # Central came back before a health check could report it down.
                 LOGGER.warning("WM_WS_M re-registered with WM_Central (session %s -> %s): "
                                "WM_Central was restarted or the link dropped", previous_session, session)
                 feed().record("IN", "WM_WS_M", "CENTRAL_SESSION_RESTORED", ws_id=self.config.ws_id,
@@ -269,6 +325,9 @@ class WateringStationEngine:
             return False
         if self.failed or self.blocked:
             LOGGER.warning("Irrigation rejected while Engine is failed")
+            return False
+        if self.weather_hold:
+            LOGGER.warning("Irrigation rejected: out of service by WM_W weather alert (%s)", self.weather_hold)
             return False
         request = IrrigationRequest(operator_id=operator_id, duration_seconds=duration_seconds,
                                     target_volume_liters=target_volume_liters)

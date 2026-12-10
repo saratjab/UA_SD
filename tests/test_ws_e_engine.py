@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest import mock
 
-from common import protocol
+from common import protocol, security
 from WM_WS.WM_WS_E.config import EngineConfig, parse_args
 from WM_WS.WM_WS_E.engine import WateringStationEngine
 from WM_WS.WM_WS_E.flow_meter import FlowMeter
@@ -96,7 +96,19 @@ class EngineTests(unittest.TestCase):
     def test_health_check_produces_health_ok(self) -> None:
         engine = WateringStationEngine(engine_config())
         response = engine.handle_monitor_message({"type": "HEALTH_CHECK", "ws_id": "WS_001", "sequence": 4})
-        self.assertEqual(response, {"type": "HEALTH_OK", "ws_id": "WS_001", "sequence": 4, "status": "OK"})
+        self.assertEqual(response, {"type": "HEALTH_OK", "ws_id": "WS_001", "sequence": 4, "status": "OK",
+                                    "key_version": None})
+
+    def test_health_check_hands_over_and_revokes_the_station_key(self) -> None:
+        engine = WateringStationEngine(engine_config())
+        key = security.b64e(bytes(range(32)))
+        response = engine.handle_monitor_message(protocol.health_check_message(
+            "WS_001", 1, station_key=(2, key)))
+        self.assertEqual(response["key_version"], 2)
+        self.assertEqual(engine.keyring.current("WS_001"), (2, bytes(range(32))))
+        response = engine.handle_monitor_message(protocol.health_check_message("WS_001", 2, revoke_key=True))
+        self.assertIsNone(response["key_version"])
+        self.assertIsNone(engine.keyring.current("WS_001"))
 
     def test_sequence_numbers_are_handled_correctly(self) -> None:
         engine = WateringStationEngine(engine_config())
@@ -154,7 +166,6 @@ class EngineTests(unittest.TestCase):
 
         self.assertFalse(valve.is_open)
         self.assertTrue(controller.wait_until_finished(timeout=2))
-        # Shutting the Engine down is an Engine fault (reported as ENGINE_FAULT).
         self.assertEqual(controller.last_result.stopped_by, "engine_error")
 
     def test_health_checks_work_while_irrigation_is_running(self) -> None:

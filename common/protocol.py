@@ -23,6 +23,12 @@ WS_E_FAULT_RESOLVED = "WS_E_FAULT_RESOLVED"
 FAULT_ACK = "FAULT_ACK"
 FAULT_NACK = "FAULT_NACK"
 WS_HEARTBEAT = "WS_HEARTBEAT"
+
+AUTH_HELLO = "AUTH_HELLO"
+AUTH_CHALLENGE = "AUTH_CHALLENGE"
+AUTH_RESPONSE = "AUTH_RESPONSE"
+AUTH_OK = "AUTH_OK"
+AUTH_FAIL = "AUTH_FAIL"
 HEARTBEAT_ACK = "HEARTBEAT_ACK"
 
 ACK = "ACK"
@@ -30,19 +36,19 @@ NACK = "NACK"
 
 
 class ProtocolError(Exception):
-    """Base class for protocol errors."""
+    pass
 
 
 class InvalidLRCError(ProtocolError):
-    """Raised when the frame LRC does not match the payload."""
+    pass
 
 
 class MalformedFrameError(ProtocolError):
-    """Raised when a frame cannot be parsed."""
+    pass
 
 
 class ConnectionClosedError(ProtocolError):
-    """Raised when the socket closes while reading a frame."""
+    pass
 
 
 def calculate_lrc(data: bytes) -> int:
@@ -135,8 +141,34 @@ def nack_message(reason: str) -> dict[str, str]:
 
 
 def register_ws_message(ws_id: str, location: str) -> dict[str, str]:
-    """Monitor -> Central. The PDF requires the WS to send its ID *and location*."""
     return {"type": REGISTER_WS, "ws_id": ws_id, "location": location}
+
+
+def auth_hello_message(ws_id: str, renew_key: bool = False) -> dict[str, Any]:
+    message: dict[str, Any] = {"type": AUTH_HELLO, "ws_id": ws_id}
+    if renew_key:
+        message["renew_key"] = True
+    return message
+
+
+def auth_challenge_message(ws_id: str, nonce: str, salt: str, iterations: int) -> dict[str, Any]:
+    return {"type": AUTH_CHALLENGE, "ws_id": ws_id, "nonce": nonce, "salt": salt, "iterations": iterations}
+
+
+def auth_response_message(ws_id: str, proof: str) -> dict[str, str]:
+    return {"type": AUTH_RESPONSE, "ws_id": ws_id, "proof": proof}
+
+
+def auth_ok_message(ws_id: str, location: str, key: str | None = None, key_version: int | None = None,
+                    cipher: str = "AES-256-GCM") -> dict[str, Any]:
+    message: dict[str, Any] = {"type": AUTH_OK, "ws_id": ws_id, "location": location}
+    if key is not None:
+        message.update({"key": key, "key_version": key_version, "cipher": cipher})
+    return message
+
+
+def auth_fail_message(reason: str) -> dict[str, str]:
+    return {"type": AUTH_FAIL, "reason": reason}
 
 
 def register_ack_message(ws_id: str) -> dict[str, str]:
@@ -164,7 +196,6 @@ def fault_message(
 
 
 def fault_resolved_message(ws_id: str, timestamp: str) -> dict[str, str]:
-    """PROPOSED: Monitor -> Central, "the contingency has been resolved"."""
     return {"type": WS_E_FAULT_RESOLVED, "ws_id": ws_id, "timestamp": timestamp}
 
 
@@ -181,10 +212,6 @@ def hello_ack_message(ws_id: str) -> dict[str, str]:
 
 
 def heartbeat_message(ws_id: str, sequence: int) -> dict[str, Any]:
-    """Monitor -> Central life message, sent every health-check interval.
-
-    Central marks the WS Disconnected when these stop arriving, and the Monitor
-    detects a vanished Central when the HEARTBEAT_ACK does not come back."""
     return {"type": WS_HEARTBEAT, "ws_id": ws_id, "sequence": sequence}
 
 
@@ -194,17 +221,18 @@ def heartbeat_ack_message(ws_id: str, sequence: Any) -> dict[str, Any]:
 
 def health_check_message(ws_id: str, sequence: int, central_connected: bool = True,
                          central_session: int | None = None,
-                         central_down_since: str | None = None) -> dict[str, Any]:
-    """Monitor -> Engine. ``central_connected`` lets the Engine refuse new
-    irrigations while CENTRAL is unreachable (a running one still finishes).
-    ``central_session`` grows by one on every successful (re-)registration, so
-    the Engine notices a Central restart even when the outage was too short to
-    be reported as ``central_connected=False``. Engines treat missing fields as
-    "connected, unknown session" (older Monitors)."""
+                         central_down_since: str | None = None,
+                         station_key: tuple[int, str] | None = None,
+                         revoke_key: bool = False) -> dict[str, Any]:
+    
     message: dict[str, Any] = {"type": HEALTH_CHECK, "ws_id": ws_id, "sequence": sequence,
                                "central_connected": central_connected}
     if central_session is not None:
         message["central_session"] = central_session
     if central_down_since is not None:
         message["central_down_since"] = central_down_since
+    if station_key is not None:
+        message["key_version"], message["key"] = station_key
+    elif revoke_key:
+        message["key_revoked"] = True
     return message

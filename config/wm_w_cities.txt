@@ -1,0 +1,11 @@
+# WM_W cities: one per line ("City" or "City,CC"). Lines starting with # are ignored.
+# Edit this file at any time: WM_W reloads it within one cycle, no restart needed.
+Madrid
+Gaza
+Hebron
+Jerusalem
+Ramallah
+Eskisehir
+Oslo
+Dura
+Alicante

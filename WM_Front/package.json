@@ -1,0 +1,13 @@
+{
+  "name": "wm-front",
+  "version": "2.0.0",
+  "private": true,
+  "description": "WaterManagement Release 2 public dashboard (reads API_Central)",
+  "main": "server.js",
+  "type": "commonjs",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  }
+}

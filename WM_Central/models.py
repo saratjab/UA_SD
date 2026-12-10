@@ -5,8 +5,6 @@ from enum import Enum
 
 
 class StationStatus(str, Enum):
-    """The five states required by the PDF. DERIVED - never stored."""
-
     AVAILABLE = "AVAILABLE"
     WATERING = "WATERING"
     LEAK = "LEAK"
@@ -15,8 +13,6 @@ class StationStatus(str, Enum):
 
 
 class AdminState(str, Enum):
-    """The only durable per-station state: blocked by CENTRAL or not."""
-
     ACTIVE = "ACTIVE"
     BLOCKED = "BLOCKED"
 
@@ -37,6 +33,7 @@ class DenyReason(str, Enum):
     ENGINE_BLOCKED = "ENGINE_BLOCKED"
     ENGINE_FAILED = "ENGINE_FAILED"
     MONITOR_UNAVAILABLE = "MONITOR_UNAVAILABLE"
+    WEATHER_ALERT = "WEATHER_ALERT"
 
 
 class EndReason(str, Enum):
@@ -57,6 +54,8 @@ class Operator:
     operator_id: str
     name: str | None
     active: bool
+    last_seen_at: str | None = None
+    last_seen_ip: str | None = None
 
 
 @dataclass(frozen=True)
@@ -101,13 +100,55 @@ class RegistrationResult:
     ok: bool
     reason: str | None
     station: Station | None
-    enrolled: bool
+
+
+@dataclass(frozen=True)
+class StationCredential:
+    ws_id: str
+    salt: bytes
+    verifier: bytes
+    iterations: int
+    key_version: int
+    issued_at: str
+
+
+@dataclass(frozen=True)
+class StationToken:
+    ws_id: str
+    salt: bytes
+    verifier: bytes
+    iterations: int
+    issued_at: str
+    expires_at: str
+    expires_epoch: float
+    ttl_seconds: float
+
+    def expired(self, now: float) -> bool:
+        return now >= self.expires_epoch
+
+
+@dataclass(frozen=True)
+class IssuedToken:
+    token: str
+    issued_at: str
+    expires_at: str
+    expires_epoch: float
+    ttl_seconds: float
+
+
+@dataclass(frozen=True)
+class RegistryResult:
+
+    ok: bool
+    reason: str | None = None
+    station: Station | None = None
+    credential: str | None = None
+    created: bool = False
+    token: IssuedToken | None = None
 
 
 @dataclass(frozen=True)
 class StationView:
-    """What the monitoring panel needs to draw one station."""
-
     ws_id: str
     location: str
     status: StationStatus
@@ -116,3 +157,14 @@ class StationView:
     fault: str | None
     flow_rate_lpm: float | None = None
     accumulated_volume_liters: float | None = None
+    weather_hold: bool = False
+
+
+@dataclass(frozen=True)
+class WeatherAlert:
+    location_key: str
+    location: str
+    reason: str
+    temperature_c: float | None
+    conditions: str | None
+    raised_at: str

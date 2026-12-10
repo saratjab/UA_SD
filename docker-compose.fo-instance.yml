@@ -9,7 +9,7 @@ services:
       - --kafka-port
       - "${KAFKA_PORT:?Set KAFKA_PORT in .env.railway}"
       - --operator-id
-      - "${FO_OPERATOR_ID:?Pass an operator ID to scripts/run-fo.sh}"
+      - "${FO_OPERATOR_ID:?Set FO_OPERATOR_ID (e.g. OP_002) for this Field Operator}"
       - --panel-host
       - 0.0.0.0
       - --panel-port

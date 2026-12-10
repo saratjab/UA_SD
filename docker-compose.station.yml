@@ -29,6 +29,24 @@ services:
       - 0.0.0.0
       - --panel-port
       - "7100"
+      - --registry-url
+      - "${REGISTRY_URL:?Set REGISTRY_URL (https://<registry-host>:<port>) in .env.railway}"
+      - --credential-file
+      - "/wm-state/${WS_ID:?Set WS_ID}.cred.json"
+    environment:
+      WM_REQUIRE_TLS: "true"
+      WM_CA_LOCATION: /run/secrets/wm-pki/ca.crt
+      REGISTRY_ENROLLMENT_TOKEN: "${REGISTRY_ENROLLMENT_TOKEN:?Set REGISTRY_ENROLLMENT_TOKEN in .env.railway}"
+      WS_AUTO_REGISTER: "${WS_AUTO_REGISTER:-false}"
+      WS_AUTO_RENEW_TOKEN: "${WS_AUTO_RENEW_TOKEN:-true}"
+    volumes:
+      - type: bind
+        source: "${WM_CA_CERT_PATH:?Set WM_CA_CERT_PATH (the ca.crt from scripts/gen_certs.sh) in .env.railway}"
+        target: /run/secrets/wm-pki/ca.crt
+        read_only: true
+        bind:
+          create_host_path: false
+      - monitor-state:/wm-state
     ports:
       - "127.0.0.1:${MONITOR_PANEL_PORT:-7101}:7100"
 
@@ -66,6 +84,7 @@ services:
       KAFKA_SASL_PASSWORD: "${KAFKA_SASL_PASSWORD:?Set KAFKA_SASL_PASSWORD in .env.railway}"
       KAFKA_SSL_CA_LOCATION: /run/secrets/kafka/ca.pem
       KAFKA_SSL_CA_PEM: "${KAFKA_SSL_CA_PEM:-}"
+      WM_REPORTED_IP: "${WM_REPORTED_IP:-}"
     volumes:
       - type: bind
         source: "${KAFKA_CA_CERT_PATH:?Set KAFKA_CA_CERT_PATH in .env.railway}"
@@ -79,3 +98,4 @@ services:
 
 volumes:
   engine-state:
+  monitor-state:

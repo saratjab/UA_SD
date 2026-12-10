@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WM Station Monitor</title>
 <link rel="stylesheet" href="static/console.css">
 <script type="application/json" id="config">__CONFIG__</script>
@@ -16,50 +17,111 @@
     </div>
   </div>
   <div class="grow"></div>
+  <span id="overall"></span>
   <span id="live" class="live">Connecting</span>
 </header>
 
-<div class="page">
+<section id="register-view" class="page" hidden>
+  <div class="login register-card card stack">
+    <div>
+      <div class="muted small-caps">WaterManagement · WM_Registry</div>
+      <h2 class="register-title">Register station <span class="mono" id="register-ws"></span></h2>
+      <p class="muted register-lead">This station is running but not registered, so WM_Central will not accept it yet. Register it to get its credential.</p>
+    </div>
+    <form id="register-form" class="stack" autocomplete="off">
+      <label class="field">Location
+        <input type="text" id="register-location" maxlength="128" placeholder="e.g. Alicante North Garden" required>
+      </label>
+      <label class="field">Enrollment token
+        <input type="password" id="register-token" autocomplete="off">
+        <span class="hint" id="register-token-hint">Given by the WaterManagement administrator (REGISTRY_ENROLLMENT_TOKEN).</span>
+      </label>
+      <div class="error-text" id="register-error"></div>
+      <button class="btn primary block" type="submit" id="register-submit">Register station</button>
+    </form>
+    <dl class="kv register-meta" id="register-meta"></dl>
+  </div>
+</section>
+
+<div id="panel-view" class="page" hidden>
   <div class="stack" id="banners"></div>
 
-  <section class="card">
-    <div class="section-head" style="margin-bottom:22px"><h2>Component links</h2></div>
+  <section class="card station-head">
+    <div class="hero">
+      <div>
+        <div class="muted">Watering station</div>
+        <div class="big mono" id="head-ws"></div>
+      </div>
+      <div>
+        <div class="muted">Location</div>
+        <div class="big" id="head-location"></div>
+      </div>
+      <div class="grow"></div>
+      <div id="head-chips" class="row"></div>
+    </div>
     <div class="chain" id="chain"></div>
   </section>
 
-  <div class="grid-2" style="align-items:start">
+  <div class="grid-2 align-start">
     <section class="card stack">
-      <div class="row"><h2>Engine health checks</h2><div class="grow"></div><span id="health-chip"></span></div>
-      <div class="row" style="gap:14px">
+      <div class="row"><h2>Engine health</h2><div class="grow"></div><span id="health-chip"></span></div>
+      <div class="row gap-14">
         <div class="heartbeat" id="heartbeat" aria-label="Recent health checks"></div>
-        <span class="muted" id="health-sub" style="font-size:12.5px"></span>
+        <span class="muted small" id="health-sub"></span>
       </div>
       <dl class="kv" id="health-kv"></dl>
       <div id="fault"></div>
     </section>
 
     <section class="card stack">
-      <div class="row"><h2>Central registration</h2><div class="grow"></div><span id="central-chip"></span></div>
+      <div class="row"><h2>Central link</h2><div class="grow"></div><span id="central-chip"></span></div>
       <dl class="kv" id="central-kv"></dl>
-      <p class="muted" style="margin:0;font-size:12.5px">A life message (heartbeat) goes to Central every health check, and every health check tells the Engine whether Central is reachable. While it is not, a running irrigation finishes and new starts are refused.</p>
+      <p class="muted small no-margin">Every health check sends a heartbeat to Central. While Central is unreachable, a running irrigation finishes and new starts are refused.</p>
+    </section>
+  </div>
+
+  <div class="grid-2 align-start">
+    <section class="card stack">
+      <div class="row"><h2>Registration</h2><div class="grow"></div><span id="registry-chip"></span></div>
+      <dl class="kv" id="registry-kv"></dl>
+    </section>
+
+    <section class="card stack">
+      <h2>Station settings</h2>
+      <form id="location-form" class="stack" autocomplete="off">
+        <label class="field">Location
+          <span class="row">
+            <input type="text" id="location-input" maxlength="128" required class="grow">
+            <button class="btn primary" type="submit" id="location-submit">Update location</button>
+          </span>
+          <span class="hint">Updates WM_Registry and Central. A running irrigation is not interrupted.</span>
+        </label>
+        <div class="error-text" id="location-error"></div>
+      </form>
+      <div class="row settings-actions">
+        <button class="btn" id="registry-token" type="button" title="Ask WM_Registry for a new short-lived authentication token">Get new token</button>
+        <button class="btn primary" id="central-authenticate" type="button" title="Authenticate with WM_Central using the token held now">Authenticate with Central</button>
+        <div class="grow"></div>
+        <button class="btn danger" id="registry-unregister" type="button">Unregister station</button>
+      </div>
     </section>
   </div>
 
   <section class="card stack">
-    <div class="row"><h2>WM_Central outages</h2><div class="grow"></div><span class="muted" style="font-size:12px">kept after Central is back</span></div>
+    <div class="row"><h2>WM_Central outages</h2><div class="grow"></div><span class="muted small">kept after Central is back</span></div>
     <div id="outages"></div>
   </section>
 
   <section class="section">
     <details class="collapsible" open>
-      <summary class="section-head"><span class="chev">&#9656;</span><h2>Live events</h2><span class="muted" style="font-size:12px">registration, fault reports and Engine sessions</span></summary>
-      <div class="row" style="margin:10px 0"><input type="search" id="event-filter" placeholder="Filter events" aria-label="Filter events"></div>
+      <summary class="section-head"><span class="chev">&#9656;</span><h2>Live events</h2><span class="muted small">registration, fault reports and Engine sessions</span></summary>
+      <div class="row filter-row"><input type="search" id="event-filter" placeholder="Filter events" aria-label="Filter events"></div>
       <div class="table-wrap feed-wrap">
         <table class="feed">
           <thead><tr><th>Time</th><th>Dir</th><th>Peer</th><th>Event</th><th>Station</th><th>Request</th><th>Detail</th></tr></thead>
           <tbody id="event-rows"></tbody>
         </table>
-        <div id="event-empty" class="empty" style="border:0;border-radius:0">Waiting for events…</div>
+        <div id="event-empty" class="empty flush">Waiting for events…</div>
       </div>
     </details>
   </section>

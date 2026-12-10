@@ -4,14 +4,16 @@ import logging
 import json
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from common.kafka_contract import CENTRAL_OPERATOR_ID, LOCAL_OPERATOR_ID, message_key
+from common.kafka_contract import CENTRAL_OPERATOR_ID, LOCAL_OPERATOR_ID, WS_COMMANDS, message_key
 
 from .models import (
+    WeatherAlert,
     AdminState,
     DenyReason,
     EndReason,
@@ -20,7 +22,23 @@ from .models import (
     IrrigationStatus,
     Operator,
     RegistrationResult,
+    RegistryResult,
     Station,
+    StationCredential,
+    StationToken,
+    IssuedToken,
+)
+from common.message_crypto import new_station_key
+
+from .audit import AuditLog
+from common.security import (
+    DEFAULT_PBKDF2_ITERATIONS,
+    clean_location,
+    derive_verifier,
+    new_auth_token,
+    new_credential,
+    new_salt,
+    valid_ws_id,
 )
 
 
@@ -31,12 +49,23 @@ SCHEMA_PATH = DB_DIR / "schema.sql"
 SEED_DEV_PATH = DB_DIR / "seed_dev.sql"
 
 MAX_WS_ID_LENGTH = 64
+RESERVED_WS_IDS = frozenset({"all"})
 
 _LIVE_SQL = "('AUTHORIZED', 'WATERING')"
 
 
+def location_key(location: str | None) -> str:
+    return (location or "").split(",", 1)[0].strip().casefold()
+
+
+DEFAULT_TOKEN_TTL_SECONDS = 60.0
+
+
+def epoch_to_iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
 def utc_now() -> str:
-    """ISO-8601 UTC, second precision, same format the Monitor produces."""
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
@@ -47,10 +76,10 @@ class Database:
         self._lock = threading.RLock()
         self._connection: sqlite3.Connection | None = None
         self._closed = False
+        self.audit = AuditLog(self)
 
 
     def _conn(self) -> sqlite3.Connection:
-        """The shared connection. Callers must already hold ``self._lock``."""
         if self._closed:
             raise RuntimeError("database is closed")
         if self._connection is None:
@@ -98,11 +127,11 @@ class Database:
                 self._connection = None
 
     def initialize(self) -> None:
-        """Create tables/indexes if missing (schema.sql is idempotent)."""
         with self._lock:
             conn = self._conn()
             self._migrate_engine_rejection_reasons(conn)
             self._migrate_requested_volume(conn)
+            self._migrate_operator_last_seen(conn)
             conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
             self._migrate_outbox_keys(conn)
             conn.executemany(
@@ -115,6 +144,14 @@ class Database:
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(irrigations)")}
         if columns and "requested_volume_l" not in columns:
             conn.execute("ALTER TABLE irrigations ADD COLUMN requested_volume_l REAL CHECK (requested_volume_l IS NULL OR requested_volume_l > 0)")
+
+    @staticmethod
+    def _migrate_operator_last_seen(conn: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(operators)")}
+        if columns and "last_seen_at" not in columns:
+            conn.execute("ALTER TABLE operators ADD COLUMN last_seen_at TEXT")
+        if columns and "last_seen_ip" not in columns:
+            conn.execute("ALTER TABLE operators ADD COLUMN last_seen_ip TEXT")
 
     @staticmethod
     def _migrate_outbox_keys(conn: sqlite3.Connection) -> None:
@@ -137,12 +174,6 @@ class Database:
             )
 
     def pending_outgoing(self, limit: int = 100) -> list[tuple[str, str, str | None, dict[str, Any]]]:
-        """Undelivered messages in insertion order.
-
-        ``rowid`` grows with every insert, so it preserves the order in which
-        decisions were made; timestamps (1 s precision) and random message IDs
-        do not, and Kafka only keeps per-partition order of what we send.
-        """
         rows = self._all("SELECT message_id, topic, message_key, message_json FROM kafka_outbox WHERE delivered_at IS NULL ORDER BY rowid LIMIT ?", (limit,))
         return [(r["message_id"], r["topic"], r["message_key"], json.loads(r["message_json"])) for r in rows]
 
@@ -151,11 +182,6 @@ class Database:
             conn.execute("UPDATE kafka_outbox SET delivered_at = ? WHERE message_id = ? AND delivered_at IS NULL", (self._clock(), message_id))
 
     def prune_delivered(self, delivered_before: str) -> int:
-        """Delete delivered messages older than ``delivered_before`` (ISO-8601 UTC).
-
-        Delivered rows are only kept for a while for auditing; without pruning
-        the table grows for as long as Central runs.
-        """
         with self.transaction() as conn:
             cursor = conn.execute(
                 "DELETE FROM kafka_outbox WHERE delivered_at IS NOT NULL AND delivered_at < ?",
@@ -169,14 +195,15 @@ class Database:
 
     @staticmethod
     def _migrate_engine_rejection_reasons(conn: sqlite3.Connection) -> None:
-        """Extend terminal reason checks while preserving existing irrigation rows."""
         row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='irrigations'"
         ).fetchone()
         if row is None or all(reason in row["sql"] for reason in (
-            "ENGINE_BLOCKED", "ENGINE_FAILED", "MONITOR_UNAVAILABLE", "TARGET_VOLUME",
+            "ENGINE_BLOCKED", "ENGINE_FAILED", "MONITOR_UNAVAILABLE", "TARGET_VOLUME", "WEATHER_ALERT",
         )):
             return
+        legacy_columns = {r["name"] for r in conn.execute("PRAGMA table_info(irrigations)")}
+        volume = "requested_volume_l" if "requested_volume_l" in legacy_columns else "NULL"
         conn.execute("PRAGMA foreign_keys = OFF")
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -187,7 +214,7 @@ class Database:
                 ws_id TEXT NOT NULL REFERENCES watering_stations (ws_id),
                 operator_id TEXT REFERENCES operators (operator_id),
                 status TEXT NOT NULL CHECK (status IN ('DENIED', 'AUTHORIZED', 'WATERING', 'ENDED')),
-                deny_reason TEXT CHECK (deny_reason IN ('WS_DISCONNECTED', 'WS_LEAK', 'WS_OUT_OF_SERVICE', 'WS_BUSY', 'OPERATOR_INACTIVE', 'ENGINE_BLOCKED', 'ENGINE_FAILED', 'MONITOR_UNAVAILABLE')),
+                deny_reason TEXT CHECK (deny_reason IN ('WS_DISCONNECTED', 'WS_LEAK', 'WS_OUT_OF_SERVICE', 'WS_BUSY', 'OPERATOR_INACTIVE', 'ENGINE_BLOCKED', 'ENGINE_FAILED', 'MONITOR_UNAVAILABLE', 'WEATHER_ALERT')),
                 requested_duration_s INTEGER CHECK (requested_duration_s IS NULL OR requested_duration_s > 0),
                 requested_volume_l REAL CHECK (requested_volume_l IS NULL OR requested_volume_l > 0),
                 requested_at TEXT NOT NULL,
@@ -205,8 +232,8 @@ class Database:
                  requested_duration_s, requested_volume_l, requested_at, started_at, ended_at, duration_s,
                  total_volume_l, end_reason)
                 SELECT irrigation_id, request_id, ws_id, operator_id, status, deny_reason,
-                       requested_duration_s, NULL, requested_at, started_at, ended_at, duration_s,
-                       total_volume_l, end_reason FROM irrigations_legacy""")
+                       requested_duration_s, {volume}, requested_at, started_at, ended_at, duration_s,
+                       total_volume_l, end_reason FROM irrigations_legacy""".format(volume=volume))
             conn.execute("DROP TABLE irrigations_legacy")
             conn.execute("COMMIT")
         except BaseException:
@@ -216,18 +243,10 @@ class Database:
             conn.execute("PRAGMA foreign_keys = ON")
 
     def load_seed_file(self, path: str | Path = SEED_DEV_PATH) -> None:
-        """Run a seed script (dev/demo data only)."""
         with self._lock:
             self._conn().executescript(Path(path).read_text(encoding="utf-8"))
 
     def recover_open_irrigations(self) -> int:
-        """Keep live requests recoverable while their outbox/Engine can resolve them.
-
-        An AUTHORIZED request may have a durable START command awaiting delivery;
-        closing it here would allow that command to execute against a terminal row.
-        Engine restart recovery emits an interrupted completion for any active
-        cycle it cannot safely resume.
-        """
         return 0
 
     def add_operator(self, operator_id: str, name: str | None = None, active: bool = True) -> None:
@@ -242,55 +261,280 @@ class Database:
         row = self._one("SELECT * FROM operators WHERE operator_id = ?", (operator_id,))
         return _operator(row) if row else None
 
+    def touch_operator(self, operator_id: str, ip: str | None = None) -> bool:
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE operators SET last_seen_at = ?, last_seen_ip = COALESCE(?, last_seen_ip) WHERE operator_id = ?",
+                (self._clock(), ip, operator_id),
+            )
+        return cursor.rowcount == 1
+
     def list_operators(self) -> list[Operator]:
         return [_operator(row) for row in self._all("SELECT * FROM operators ORDER BY operator_id")]
 
 
-    def register_station(self, ws_id: str, location: str | None) -> RegistrationResult:
-        """Enroll a new station or re-authenticate a known one (one transaction).
 
-        * unknown ID + location   -> enrolled
-        * unknown ID, no location -> rejected ("missing_location")
-        * known ID                -> authenticated; location refreshed if it changed
-        """
-        ws_id = ws_id.strip()
-        if not ws_id or len(ws_id) > MAX_WS_ID_LENGTH:
-            return RegistrationResult(False, "invalid_ws_id", None, False)
-        location = location.strip() if isinstance(location, str) else None
-        if not location:
-            location = None
+    def registry_register(self, ws_id: str, location: str,
+                          *, iterations: int = DEFAULT_PBKDF2_ITERATIONS,
+                          token_ttl: float = DEFAULT_TOKEN_TTL_SECONDS) -> RegistryResult:
 
+        if not valid_ws_id(ws_id):
+            return RegistryResult(False, "invalid_ws_id")
+        if ws_id.lower() in RESERVED_WS_IDS:
+            return RegistryResult(False, "reserved_ws_id")
+        clean = clean_location(location)
+        if clean is None:
+            return RegistryResult(False, "invalid_location")
+        credential = new_credential()
+        salt = new_salt()
+        verifier = derive_verifier(credential, salt, iterations)
         now = self._clock()
         with self.transaction() as conn:
-            row = conn.execute(
-                "SELECT * FROM watering_stations WHERE ws_id = ?", (ws_id,)
-            ).fetchone()
-            if row is None:
-                if location is None:
-                    return RegistrationResult(False, "missing_location", None, False)
-                conn.execute(
-                    "INSERT INTO watering_stations (ws_id, location, admin_state, registered_at, last_seen_at) "
-                    "VALUES (?, ?, 'ACTIVE', ?, ?)",
-                    (ws_id, location, now, now),
-                )
-                enrolled = True
-            else:
-                conn.execute(
-                    "UPDATE watering_stations SET location = ?, last_seen_at = ? WHERE ws_id = ?",
-                    (location or row["location"], now, ws_id),
-                )
-                enrolled = False
-            station = _station(
-                conn.execute("SELECT * FROM watering_stations WHERE ws_id = ?", (ws_id,)).fetchone()
+            if conn.execute("SELECT 1 FROM station_credentials WHERE ws_id = ?", (ws_id,)).fetchone():
+                return RegistryResult(False, "already_registered")
+            conn.execute(
+                "INSERT INTO watering_stations (ws_id, location, admin_state, registered_at) "
+                "VALUES (?, ?, 'ACTIVE', ?) "
+                "ON CONFLICT (ws_id) DO UPDATE SET location = excluded.location, registered_at = excluded.registered_at",
+                (ws_id, clean, now),
             )
-        return RegistrationResult(True, None, station, enrolled)
+            conn.execute(
+                "INSERT INTO station_credentials (ws_id, salt, verifier, iterations, issued_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (ws_id, salt, verifier, iterations, now),
+            )
+            token = self._store_token(conn, ws_id, token_ttl, iterations)
+            station = _station(conn.execute("SELECT * FROM watering_stations WHERE ws_id = ?", (ws_id,)).fetchone())
+        return RegistryResult(True, None, station, credential, created=True, token=token)
+
+    @staticmethod
+    def _store_token(conn: sqlite3.Connection, ws_id: str, ttl: float, iterations: int,
+                     now: float | None = None) -> IssuedToken:
+        issued = time.time() if now is None else now
+        expires = issued + ttl
+        token = new_auth_token()
+        salt = new_salt()
+        conn.execute(
+            "INSERT INTO station_tokens (ws_id, salt, verifier, iterations, issued_at, expires_at, expires_epoch, "
+            "ttl_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (ws_id) DO UPDATE SET salt = excluded.salt, verifier = excluded.verifier, "
+            "iterations = excluded.iterations, issued_at = excluded.issued_at, expires_at = excluded.expires_at, "
+            "expires_epoch = excluded.expires_epoch, ttl_seconds = excluded.ttl_seconds",
+            (ws_id, salt, derive_verifier(token, salt, iterations), iterations, epoch_to_iso(issued),
+             epoch_to_iso(expires), expires, ttl),
+        )
+        return IssuedToken(token, epoch_to_iso(issued), epoch_to_iso(expires), expires, ttl)
+
+    def issue_auth_token(self, ws_id: str, ttl: float, *, iterations: int = DEFAULT_PBKDF2_ITERATIONS,
+                         now: float | None = None) -> IssuedToken | None:
+        if ttl <= 0:
+            raise ValueError("token TTL must be positive")
+        with self.transaction() as conn:
+            if not conn.execute("SELECT 1 FROM station_credentials WHERE ws_id = ?", (ws_id,)).fetchone():
+                return None
+            return self._store_token(conn, ws_id, ttl, iterations, now)
+
+    def get_auth_token(self, ws_id: str) -> StationToken | None:
+        row = self._one("SELECT * FROM station_tokens WHERE ws_id = ?", (ws_id,))
+        if row is None:
+            return None
+        return StationToken(row["ws_id"], bytes(row["salt"]), bytes(row["verifier"]), int(row["iterations"]),
+                            row["issued_at"], row["expires_at"], float(row["expires_epoch"]),
+                            float(row["ttl_seconds"]))
+
+    def auth_token_info(self, ws_id: str, now: float | None = None) -> dict[str, Any]:
+        token = self.get_auth_token(ws_id)
+        if token is None:
+            return {"state": "NONE", "issued_at": None, "expires_at": None, "ttl_seconds": None,
+                    "seconds_left": None}
+        left = token.expires_epoch - (time.time() if now is None else now)
+        return {"state": "VALID" if left > 0 else "EXPIRED", "issued_at": token.issued_at,
+                "expires_at": token.expires_at, "ttl_seconds": token.ttl_seconds,
+                "seconds_left": max(0, round(left, 1))}
+
+    def registry_update_location(self, ws_id: str, location: str) -> RegistryResult:
+        clean = clean_location(location)
+        if clean is None:
+            return RegistryResult(False, "invalid_location")
+        with self.transaction() as conn:
+            if not conn.execute("SELECT 1 FROM station_credentials WHERE ws_id = ?", (ws_id,)).fetchone():
+                return RegistryResult(False, "not_registered")
+            conn.execute("UPDATE watering_stations SET location = ? WHERE ws_id = ?", (clean, ws_id))
+            station = _station(conn.execute("SELECT * FROM watering_stations WHERE ws_id = ?", (ws_id,)).fetchone())
+        return RegistryResult(True, None, station)
+
+    def registry_unregister(self, ws_id: str) -> bool:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM station_tokens WHERE ws_id = ?", (ws_id,))
+            cursor = conn.execute("DELETE FROM station_credentials WHERE ws_id = ?", (ws_id,))
+            conn.execute("DELETE FROM station_keys WHERE ws_id = ?", (ws_id,))
+        return cursor.rowcount > 0
+
+
+    def raise_weather_alert(self, location: str, reason: str, temperature_c: float | None = None,
+                            conditions: str | None = None, source_ip: str | None = None) -> bool:
+        key = location_key(location)
+        if not key:
+            raise ValueError("location is required")
+        with self.transaction() as conn:
+            row = conn.execute("SELECT reason FROM weather_alerts WHERE location_key = ?", (key,)).fetchone()
+            if row is None:
+                conn.execute("INSERT INTO weather_alerts (location_key, location, reason, temperature_c, conditions, "
+                             "raised_at, raised_by_ip) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                             (key, location.strip(), reason, temperature_c, conditions, self._clock(), source_ip))
+                return True
+            conn.execute("UPDATE weather_alerts SET reason = ?, temperature_c = ?, conditions = ? WHERE location_key = ?",
+                         (reason, temperature_c, conditions, key))
+            return row["reason"] != reason
+
+    def cancel_weather_alert(self, location: str) -> WeatherAlert | None:
+        key = location_key(location)
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM weather_alerts WHERE location_key = ?", (key,)).fetchone()
+            if row is None:
+                return None
+            conn.execute("DELETE FROM weather_alerts WHERE location_key = ?", (key,))
+        return _weather_alert(row)
+
+    def weather_alerts(self) -> dict[str, WeatherAlert]:
+        rows = self._all("SELECT * FROM weather_alerts ORDER BY location_key")
+        return {row["location_key"]: _weather_alert(row) for row in rows}
+
+    def issue_station_key(self, ws_id: str, *, renew: bool = False) -> tuple[str, int | None, bytes | None]:
+        now = self._clock()
+        with self.transaction() as conn:
+            row = conn.execute("SELECT key, key_version FROM station_keys WHERE ws_id = ?", (ws_id,)).fetchone()
+            if row is None:
+                key = new_station_key()
+                conn.execute("INSERT INTO station_keys (ws_id, key, key_version, issued_at) VALUES (?, ?, 1, ?)",
+                             (ws_id, key, now))
+                return "issued", 1, key
+            if row["key"] is not None:
+                return "existing", int(row["key_version"]), bytes(row["key"])
+            if not renew:
+                return "revoked", None, None
+            key = new_station_key()
+            version = int(row["key_version"]) + 1
+            conn.execute("UPDATE station_keys SET key = ?, key_version = ?, issued_at = ?, revoked_at = NULL "
+                         "WHERE ws_id = ?", (key, version, now, ws_id))
+            return "renewed", version, key
+
+
+    def tamper_station_key(self, ws_id: str) -> int | None:
+        with self.transaction() as conn:
+            row = conn.execute("SELECT key, key_version FROM station_keys WHERE ws_id = ?", (ws_id,)).fetchone()
+            if row is None or row["key"] is None:
+                return None
+            if conn.execute("SELECT 1 FROM station_key_tamper WHERE ws_id = ?", (ws_id,)).fetchone() is None:
+                conn.execute("INSERT INTO station_key_tamper (ws_id, original, key_version, tampered_at) "
+                             "VALUES (?, ?, ?, ?)", (ws_id, bytes(row["key"]), int(row["key_version"]), self._clock()))
+            conn.execute("UPDATE station_keys SET key = ? WHERE ws_id = ?", (new_station_key(), ws_id))
+        return int(row["key_version"])
+
+    def untamper_station_key(self, ws_id: str) -> tuple[int, str] | None:
+        with self.transaction() as conn:
+            row = conn.execute("SELECT original, key_version, tampered_at FROM station_key_tamper WHERE ws_id = ?",
+                               (ws_id,)).fetchone()
+            if row is None:
+                return None
+            conn.execute("UPDATE station_keys SET key = ? WHERE ws_id = ? AND key_version = ?",
+                         (bytes(row["original"]), ws_id, int(row["key_version"])))
+            conn.execute("DELETE FROM station_key_tamper WHERE ws_id = ?", (ws_id,))
+        return int(row["key_version"]), row["tampered_at"]
+
+    def station_key_tampered(self, ws_id: str) -> bool:
+        return self._one("SELECT 1 FROM station_key_tamper WHERE ws_id = ?", (ws_id,)) is not None
+
+    def requeue_station_commands(self, ws_id: str, since: str) -> int:        
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE kafka_outbox SET delivered_at = NULL WHERE delivered_at IS NOT NULL AND delivered_at >= ? "
+                "AND topic = ? AND json_extract(message_json, '$.ws_id') = ?", (since, WS_COMMANDS, ws_id))
+            return cursor.rowcount
+
+
+    MAX_PARKED_MESSAGES = 1000
+
+    def park_rejected(self, topic: str, ws_id: str | None, key_version: int | None, reason: str, raw: bytes) -> int:
+        with self.transaction() as conn:
+            conn.execute("INSERT INTO rejected_messages (topic, ws_id, key_version, reason, raw, received_at) "
+                         "VALUES (?, ?, ?, ?, ?, ?)", (topic, ws_id, key_version, reason, bytes(raw), self._clock()))
+            conn.execute("DELETE FROM rejected_messages WHERE id NOT IN "
+                         "(SELECT id FROM rejected_messages ORDER BY id DESC LIMIT ?)", (self.MAX_PARKED_MESSAGES,))
+            return int(conn.execute("SELECT COUNT(*) FROM rejected_messages WHERE ws_id IS ?", (ws_id,)).fetchone()[0])
+
+    def parked_messages(self, ws_id: str | None = None, limit: int = 200) -> list[tuple[int, str, str | None, bytes]]:
+        if ws_id is None:
+            rows = self._all("SELECT id, topic, ws_id, raw FROM rejected_messages ORDER BY id LIMIT ?", (limit,))
+        else:
+            rows = self._all("SELECT id, topic, ws_id, raw FROM rejected_messages WHERE ws_id = ? ORDER BY id LIMIT ?",
+                             (ws_id, limit))
+        return [(int(r["id"]), r["topic"], r["ws_id"], bytes(r["raw"])) for r in rows]
+
+    def delete_parked(self, message_id: int) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM rejected_messages WHERE id = ?", (message_id,))
+
+    def parked_count(self, ws_id: str | None = None) -> int:
+        if ws_id is None:
+            return int(self._one("SELECT COUNT(*) AS n FROM rejected_messages")["n"])
+        return int(self._one("SELECT COUNT(*) AS n FROM rejected_messages WHERE ws_id = ?", (ws_id,))["n"])
+
+    def revoke_station_key(self, ws_id: str) -> int | None:
+        with self.transaction() as conn:
+            row = conn.execute("SELECT key, key_version FROM station_keys WHERE ws_id = ?", (ws_id,)).fetchone()
+            if row is None or row["key"] is None:
+                return None
+            conn.execute("DELETE FROM station_key_tamper WHERE ws_id = ?", (ws_id,))
+            conn.execute("UPDATE station_keys SET key = NULL, revoked_at = ? WHERE ws_id = ?", (self._clock(), ws_id))
+        return int(row["key_version"])
+
+    def current_station_key(self, ws_id: str) -> tuple[int, bytes] | None:
+        row = self._one("SELECT key, key_version FROM station_keys WHERE ws_id = ? AND key IS NOT NULL", (ws_id,))
+        return (int(row["key_version"]), bytes(row["key"])) if row else None
+
+    def station_key_info(self, ws_id: str) -> dict[str, Any]:
+        row = self._one("SELECT key IS NOT NULL AS active, key_version, issued_at, revoked_at "
+                        "FROM station_keys WHERE ws_id = ?", (ws_id,))
+        if row is None:
+            return {"state": "NONE", "key_version": None, "issued_at": None, "revoked_at": None}
+        return {"state": "ACTIVE" if row["active"] else "REVOKED", "key_version": int(row["key_version"]),
+                "issued_at": row["issued_at"], "revoked_at": row["revoked_at"]}
+
+    def get_credential(self, ws_id: str) -> StationCredential | None:
+        row = self._one("SELECT * FROM station_credentials WHERE ws_id = ?", (ws_id,))
+        if row is None:
+            return None
+        return StationCredential(row["ws_id"], bytes(row["salt"]), bytes(row["verifier"]),
+                                 int(row["iterations"]), int(row["key_version"]), row["issued_at"])
+
+    def keyring(self) -> "DatabaseKeyring":
+        return DatabaseKeyring(self)
+
+    def is_registered(self, ws_id: str) -> bool:
+        return self._one("SELECT 1 FROM station_credentials WHERE ws_id = ?", (ws_id,)) is not None
+
+    def authenticated_station(self, ws_id: str) -> RegistrationResult:
+        if not valid_ws_id(ws_id):
+            return RegistrationResult(False, "invalid_ws_id", None)
+        with self.transaction() as conn:
+            if not conn.execute("SELECT 1 FROM station_credentials WHERE ws_id = ?", (ws_id,)).fetchone():
+                return RegistrationResult(False, "not_registered", None)
+            conn.execute("UPDATE watering_stations SET last_seen_at = ? WHERE ws_id = ?", (self._clock(), ws_id))
+            station = _station(conn.execute("SELECT * FROM watering_stations WHERE ws_id = ?", (ws_id,)).fetchone())
+        return RegistrationResult(True, None, station)
 
     def get_station(self, ws_id: str) -> Station | None:
         row = self._one("SELECT * FROM watering_stations WHERE ws_id = ?", (ws_id,))
         return _station(row) if row else None
 
-    def list_stations(self) -> list[Station]:
-        return [_station(row) for row in self._all("SELECT * FROM watering_stations ORDER BY ws_id")]
+    def list_stations(self, registered_only: bool = False) -> list[Station]:
+        if registered_only:
+            sql = ("SELECT s.* FROM watering_stations s "
+                   "JOIN station_credentials c ON c.ws_id = s.ws_id ORDER BY s.ws_id")
+        else:
+            sql = "SELECT * FROM watering_stations ORDER BY ws_id"
+        return [_station(row) for row in self._all(sql)]
 
     def set_admin_state(self, ws_id: str, state: AdminState, outgoing: list[tuple[str, str, str | None, dict[str, Any]]] | None = None) -> bool:
         with self.transaction() as conn:
@@ -315,8 +559,6 @@ class Database:
         details: str = "",
         detected_at: str | None = None,
     ) -> bool:
-        """Record a fault. Returns False if the station already has an open one
-        (the partial unique index makes the repeat a no-op)."""
         with self.transaction() as conn:
             cursor = conn.execute(
                 "INSERT OR IGNORE INTO faults (ws_id, fault_type, details, detected_at) "
@@ -352,13 +594,6 @@ class Database:
         denied_outgoing: list[tuple[str, str, str | None, dict[str, Any]]] | None = None,
         requested_volume_l: float | None = None,
     ) -> IrrigationRecord:
-        """Persist one request as AUTHORIZED, or DENIED if ``deny_reason`` is given.
-
-        * Idempotent: a repeated ``request_id`` returns the stored record untouched.
-        * If the caller wanted to authorize but the station already has a live
-          irrigation, the request is stored as DENIED / WS_BUSY.
-          (The partial unique index is the safety net behind this check.)
-        """
         with self.transaction() as conn:
             existing = conn.execute(
                 "SELECT * FROM irrigations WHERE request_id = ?", (request_id,)
@@ -394,7 +629,6 @@ class Database:
         return _irrigation(row)
 
     def mark_irrigation_started(self, request_id: str, started_at: str | None = None, outgoing: list[tuple[str, str, str | None, dict[str, Any]]] | None = None) -> bool:
-        """AUTHORIZED -> WATERING (first sign of life from the Engine)."""
         with self.transaction() as conn:
             cursor = conn.execute(
                 "UPDATE irrigations SET status = 'WATERING', started_at = ? "
@@ -405,7 +639,6 @@ class Database:
         return cursor.rowcount == 1
 
     def reject_authorized_irrigation(self, request_id: str, reason: DenyReason, outgoing: list[tuple[str, str, str | None, dict[str, Any]]] | None = None) -> bool:
-        """Record an Engine rejection before watering as DENIED, not ENDED."""
         if reason not in {DenyReason.ENGINE_BLOCKED, DenyReason.ENGINE_FAILED, DenyReason.MONITOR_UNAVAILABLE,
                           DenyReason.WS_BUSY}:
             raise ValueError("reason must describe an Engine start rejection")
@@ -424,11 +657,6 @@ class Database:
         now: datetime,
         outgoing_factory: Callable[[IrrigationRecord], list[tuple[str, str, str | None, dict[str, Any]]]],
     ) -> list[IrrigationRecord]:
-        """Deny AUTHORIZED requests the Engine never started or rejected.
-
-        Without this, a lost START or a silent Engine leaves the row live, and
-        the partial unique index then denies every later request as WS_BUSY.
-        """
         expired: list[IrrigationRecord] = []
         with self.transaction() as conn:
             rows = conn.execute("SELECT * FROM irrigations WHERE status = 'AUTHORIZED'").fetchall()
@@ -458,7 +686,6 @@ class Database:
         ended_at: str | None = None,
         outgoing: list[tuple[str, str, str | None, dict[str, Any]]] | None = None,
     ) -> bool:
-        """Close a live irrigation. Returns False if it was not live (idempotent)."""
         with self.transaction() as conn:
             cursor = conn.execute(
                 "UPDATE irrigations SET status = 'ENDED', end_reason = ?, ended_at = ?, "
@@ -479,12 +706,6 @@ class Database:
         self, request_id: str, *, duration_s: float, total_volume_l: float,
         ended_at: str | None = None,
     ) -> bool:
-        """Attach a late Engine final reading without changing a safety terminal state.
-
-        A Monitor fault/block can close the row before the Engine completion reaches
-        Kafka.  The authoritative LEAK/BLOCKED state must win, but its real final
-        flow reading is still useful for audit.
-        """
         with self.transaction() as conn:
             cursor = conn.execute(
                 "UPDATE irrigations SET duration_s = COALESCE(duration_s, ?), "
@@ -501,12 +722,6 @@ class Database:
         end_reason: EndReason,
         outgoing_factory: Callable[[IrrigationRecord], list[tuple[str, str, str | None, dict[str, Any]]]] | None = None,
     ) -> IrrigationRecord | None:
-        """Close whatever is live on a station (used when CENTRAL itself infers
-        the end: disconnect, leak, block). Returns the closed record, if any.
-
-        ``outgoing_factory`` builds the messages that announce the end (STOP to
-        the Engine, final summary to the operator); they are stored in the same
-        transaction, so the state change and its notifications cannot diverge."""
         now = self._clock()
         with self.transaction() as conn:
             row = conn.execute(
@@ -531,7 +746,6 @@ class Database:
         return _irrigation(row) if row else None
 
     def list_irrigations(self) -> list[IrrigationRecord]:
-        """Return request history in creation order for CENTRAL audit/display."""
         return [_irrigation(row) for row in self._all("SELECT * FROM irrigations ORDER BY irrigation_id")]
 
     def get_live_irrigation(self, ws_id: str) -> IrrigationRecord | None:
@@ -546,7 +760,22 @@ class Database:
 
 
 def _operator(row: sqlite3.Row) -> Operator:
-    return Operator(row["operator_id"], row["name"], bool(row["active"]))
+    keys = row.keys()
+    return Operator(row["operator_id"], row["name"], bool(row["active"]),
+                    row["last_seen_at"] if "last_seen_at" in keys else None,
+                    row["last_seen_ip"] if "last_seen_ip" in keys else None)
+
+
+class DatabaseKeyring:
+    def __init__(self, db: Database) -> None:
+        self._db = db
+
+    def current(self, ws_id: str) -> tuple[int, bytes] | None:
+        return self._db.current_station_key(ws_id)
+
+    def get(self, ws_id: str, key_version: int) -> bytes | None:
+        current = self._db.current_station_key(ws_id)
+        return current[1] if current is not None and current[0] == key_version else None
 
 
 def _station(row: sqlite3.Row) -> Station:
@@ -587,3 +816,9 @@ def _irrigation(row: sqlite3.Row) -> IrrigationRecord:
         end_reason=EndReason(row["end_reason"]) if row["end_reason"] else None,
         requested_volume_l=row["requested_volume_l"] if "requested_volume_l" in row.keys() else None,
     )
+
+
+def _weather_alert(row: Any) -> WeatherAlert:
+    return WeatherAlert(location_key=row["location_key"], location=row["location"], reason=row["reason"],
+                        temperature_c=row["temperature_c"], conditions=row["conditions"],
+                        raised_at=row["raised_at"])

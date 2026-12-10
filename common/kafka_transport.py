@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from typing import Any, Callable
 
 from .kafka_contract import TOPIC_KEYS, encode, message_key
+from .message_crypto import NoStationKey
 
 LOGGER = logging.getLogger(__name__)
 
@@ -100,7 +101,12 @@ def kafka_security_config(environ: Mapping[str, str] | None = None) -> dict[str,
 
 
 class KafkaPublisher:
-    def __init__(self, bootstrap_servers: str, producer: Any | None = None) -> None:
+    """Kafka producer. With a ``cipher`` (Release 2) station-channel messages
+    are sealed with the station's AES-256-GCM key at send time, so a message
+    waiting in an outbox is always encrypted with the key valid when it leaves."""
+
+    def __init__(self, bootstrap_servers: str, producer: Any | None = None, *, cipher: Any | None = None) -> None:
+        self.cipher = cipher
         if producer is None:
             if Producer is None:
                 raise KafkaUnavailable("confluent-kafka is not installed")
@@ -110,6 +116,9 @@ class KafkaPublisher:
                 "enable.idempotence": True,
             })
         self._producer = producer
+
+    def _encode(self, topic: str, message: dict[str, Any]) -> bytes:
+        return self.cipher.seal_bytes(topic, message) if self.cipher is not None else encode(message)
 
     @staticmethod
     def _partition_key(topic: str, message: dict[str, Any], key: str | None) -> str | None:
@@ -134,9 +143,12 @@ class KafkaPublisher:
             if err:
                 LOGGER.warning("Best-effort Kafka delivery failed topic=%s: %s", topic, err)
         try:
-            self._producer.produce(topic, encode(message), key=key, on_delivery=report)
+            self._producer.produce(topic, self._encode(topic, message), key=key, on_delivery=report)
             self._producer.poll(0)
             return True
+        except NoStationKey as exc:
+            LOGGER.info("Best-effort Kafka send dropped topic=%s: %s", topic, exc)
+            return False
         except (BufferError, KafkaException) as exc:
             LOGGER.warning("Best-effort Kafka send dropped topic=%s: %s", topic, exc)
             return False
@@ -147,7 +159,7 @@ class KafkaPublisher:
         def report(err: Any, _msg: Any) -> None:
             if err:
                 delivered.append(RuntimeError(str(err)))
-        self._producer.produce(topic, encode(message), key=key, on_delivery=report)
+        self._producer.produce(topic, self._encode(topic, message), key=key, on_delivery=report)
         remaining = self._producer.flush(10)
         if remaining:
             raise RuntimeError("Kafka delivery timed out")
