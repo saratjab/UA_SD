@@ -49,13 +49,43 @@ class CentralClientTests(unittest.TestCase):
         client_result, _ = self._run_authentication(credential, salt, b"x" * 32, accept=False)
         self.assertFalse(client_result)
 
-    def test_without_credential_nothing_is_sent(self) -> None:
+    def _answer(self, server_sock, reply):
+        def serve():
+            received.append(protocol.receive_message(server_sock))
+            protocol.send_message(server_sock, reply)
+        received: list = []
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        return thread, received
+
+    def test_unregistered_station_is_denied_by_central(self) -> None:
         server_sock, client_sock = socket.socketpair()
+        client_sock.settimeout(3)
         client = CentralClient("unused", 0, "WS_001")
         client.sock = client_sock
+        thread, received = self._answer(server_sock, protocol.auth_fail_message("not_registered"))
         try:
             self.assertFalse(client.register())
-            self.assertEqual(client.last_auth_failure, "no_credential")
+            thread.join(3)
+            self.assertEqual([m["type"] for m in received], ["AUTH_HELLO"])
+            self.assertEqual(client.last_auth_failure, "not_registered")
+            self.assertTrue(client.auth_blocked)
+        finally:
+            client.close()
+            server_sock.close()
+
+    def test_without_a_token_no_proof_is_sent(self) -> None:
+        server_sock, client_sock = socket.socketpair()
+        client_sock.settimeout(3)
+        client = CentralClient("unused", 0, "WS_001")
+        client.sock = client_sock
+        challenge = {"type": protocol.AUTH_CHALLENGE, "ws_id": "WS_001", "nonce": "n", "salt": "c2FsdA==",
+                     "iterations": 1000}
+        thread, received = self._answer(server_sock, challenge)
+        try:
+            self.assertFalse(client.register())
+            thread.join(3)
+            self.assertEqual(client.last_auth_failure, "no_token")
             self.assertTrue(client.auth_blocked)
             server_sock.setblocking(False)
             with self.assertRaises(BlockingIOError):

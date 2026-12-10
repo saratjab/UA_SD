@@ -40,7 +40,7 @@ class WMWSIntegrationTests(unittest.TestCase):
         self.db.initialize()
         self.state = StateManager(self.db)
         self.server_tls = server_context()
-        self.credential = self.db.registry_register("WS_INT", "Integration Garden", iterations=1000).credential
+        self.credential = self.db.registry_register("WS_INT", "Integration Garden", iterations=1000).token.token
         self.central = CentralSocketServer("127.0.0.1", 0, self.state, ssl_context=self.server_tls)
         self.central.start()
 

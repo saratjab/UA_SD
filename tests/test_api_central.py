@@ -68,7 +68,7 @@ class ApiCentralTests(DatabaseTestCase):
             for key, item in value.items():
                 if key == "key":
                     self.assertIsInstance(item, dict)
-                    self.assertLessEqual(set(item), {"state", "key_version", "issued_at", "revoked_at"})
+                    self.assertLessEqual(set(item), {"state", "key_version", "issued_at", "revoked_at", "tampered_at_central"})
                 self.assert_no_secrets(item)
         elif isinstance(value, list):
             for item in value:

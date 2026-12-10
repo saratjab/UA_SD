@@ -139,6 +139,10 @@ class FakeCentral:
         self._check()
         self.readings[location.lower()] = reading
 
+    def put_status(self, status):
+        self._check()
+        self.status = status
+
     def forget_reading(self, location):
         self._check()
         self.readings.pop(location.lower(), None)
@@ -151,7 +155,8 @@ class OfficeTests(unittest.TestCase):
         self.path = Path(self.dir.name) / "cities.txt"
         self.path.write_text("Alicante\nOslo\n", encoding="utf-8")
         self.weather, self.central = FakeWeather(), FakeCentral()
-        self.office = WeatherOffice(CityList(self.path), self.weather, self.central, interval=0.01)
+        self.office = WeatherOffice(CityList(self.path), self.weather, self.central, interval=0.01,
+                                    max_calls_per_minute=10**6)   
 
     def test_alert_only_on_change_and_cancel_when_good_again(self) -> None:
         self.weather.data["oslo"] = owm(-3.0, "Snow")
@@ -211,6 +216,36 @@ class OfficeTests(unittest.TestCase):
         self.assertIn("oslo", self.central.alerts)
         row = [c for c in self.office.snapshot()["cities"] if c["city"] == "Oslo"][0]
         self.assertEqual((row["bad"], row["error"]), (True, "OpenWeather unreachable"))
+
+    def test_openweather_down_and_restored_messages_reach_central(self) -> None:
+        self.office.tick()
+        self.assertEqual(self.central.status["openweather"], "ok")
+        observed = self.central.readings["oslo"]["observed_at"]
+        down = WeatherError("OpenWeather unreachable (timed out)")
+        self.weather.data.update({"alicante": down, "oslo": down})
+        with self.assertLogs("wm_w", level="ERROR") as logs:
+            self.office.tick()
+        self.assertIn("Unable to access the weather. Connection to OpenWeather not available.", "\n".join(logs.output))
+        self.assertEqual(self.central.status["openweather"], "down")
+        self.assertIn("OpenWeather unreachable", self.central.status["error"])
+        self.assertEqual(self.central.readings["oslo"]["observed_at"], observed)
+        row = [c for c in self.office.snapshot()["cities"] if c["city"] == "Oslo"][0]
+        self.assertTrue(row["stale"])
+        self.weather.data.clear()
+        with self.assertLogs("wm_w", level="WARNING") as logs:
+            self.office.tick()
+        self.assertIn("Connection to OpenWeather restored.", "\n".join(logs.output))
+        self.assertEqual(self.central.status["openweather"], "ok")
+
+    def test_many_cities_stretch_the_cycle_to_respect_the_call_limit(self) -> None:
+        self.path.write_text("\n".join(f"City{i}" for i in range(9)) + "\n", encoding="utf-8")
+        office = WeatherOffice(CityList(self.path), self.weather, self.central, interval=4.0)
+        with self.assertLogs("wm_w", level="WARNING") as logs:
+            self.assertAlmostEqual(office.cycle_seconds(), 9.0)
+        self.assertIn("135 OpenWeather calls/min", logs.output[0])
+        self.path.write_text("Alicante\n", encoding="utf-8")
+        office.cities.reload_if_changed()
+        self.assertEqual(office.cycle_seconds(), 4.0)
 
     def test_rejected_token_is_reported_not_raised(self) -> None:
         self.central.weather = mock.Mock(side_effect=CentralRejected(403, "forbidden"))

@@ -143,7 +143,7 @@ class WeatherHoldTests(DatabaseTestCase):
     def test_station_table_marks_weather_hold(self) -> None:
         from WM_Central.monitoring import format_station_table
         self.db.raise_weather_alert("Alicante", "rain")
-        self.assertIn("Out (weather)", format_station_table(self.state.snapshot(registered_only=True)))
+        self.assertIn("Out of Service (weather)", format_station_table(self.state.snapshot(registered_only=True)))
 
 
 class DenyReasonMigrationTests(unittest.TestCase):

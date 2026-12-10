@@ -134,6 +134,31 @@ class ApiCentralWeatherTests(DatabaseTestCase):
         [entry] = events["entries"]
         self.assertIn("WM_W (weather office) raised a weather alert for Alicante", entry["message"])
         self.assertNotIn("source_ip", entry)
+    def test_openweather_down_and_restored_are_logged_audited_and_shown(self) -> None:
+        status, _ = self.call("PUT", "/api/v1/weather/status", {"openweather": "ok", "interval_seconds": 4},
+                              token=WEATHER)
+        self.assertEqual(status, 200)
+        self.assertIsNone(self.call("GET", "/api/v1/weather")[1]["office"]["message"])
+        with self.assertLogs("wm_central.api_central", level="ERROR") as logs:
+            self.call("PUT", "/api/v1/weather/status", {"openweather": "down", "error": "timed out"}, token=WEATHER)
+        self.assertIn("Unable to access the weather. Connection to OpenWeather not available.", logs.output[0])
+        office = self.call("GET", "/api/v1/weather", token=READ)[1]["office"]
+        self.assertEqual((office["connected"], office["openweather"]), (True, "down"))
+        self.assertEqual(office["message"], "Unable to access the weather. Connection to OpenWeather not available.")
+        self.assertEqual(self.db.audit.query(action="OPENWEATHER_UNAVAILABLE")[0]["outcome"], "FAILURE")
+        self.call("PUT", "/api/v1/weather/status", {"openweather": "ok"}, token=WEATHER)
+        self.assertTrue(self.db.audit.query(action="OPENWEATHER_RESTORED"))
+
+    def test_old_observation_is_marked_stale(self) -> None:
+        self.call("PUT", "/api/v1/weather/readings/Oslo", {"bad": False, "observed_at": "2020-01-01T00:00:00Z"},
+                  token=WEATHER)
+        self.call("PUT", "/api/v1/weather/readings/Alicante", {"bad": False}, token=WEATHER)
+        readings = {r["location"]: r for r in self.call("GET", "/api/v1/weather", token=READ)[1]["readings"]}
+        self.assertTrue(readings["Oslo"]["stale"])
+        self.assertFalse(readings["Alicante"]["stale"])
+
+    def test_only_the_weather_or_admin_token_may_report_status(self) -> None:
+        self.assertEqual(self.call("PUT", "/api/v1/weather/status", {"openweather": "ok"}, token=READ)[0], 403)
 
 
 class WeatherTokenConfigTests(DatabaseTestCase):

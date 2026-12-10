@@ -111,7 +111,7 @@ class AuditedSocketTests(AuditTestCase):
         self.server = CentralSocketServer("127.0.0.1", 0, self.state)
         self.server.start()
         self.addCleanup(self.server.stop)
-        self.credential = self.db.registry_register("WS_1", "Alicante", iterations=1000).credential
+        self.credential = self.db.registry_register("WS_1", "Alicante", iterations=1000).token.token
 
     def connect(self) -> socket.socket:
         sock = socket.create_connection(("127.0.0.1", self.server.port), timeout=3)
