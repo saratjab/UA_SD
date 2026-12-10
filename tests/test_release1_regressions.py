@@ -65,3 +65,25 @@ class EngineManualStartTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CentralOutboxLoopTests(unittest.TestCase):
+    def test_an_outbox_error_does_not_stop_the_heartbeat(self) -> None:
+        import threading
+        from WM_Central import WM_Central as central_main
+
+        service = mock.MagicMock()
+        service.HEARTBEAT_INTERVAL_SECONDS = 2.0
+        service.flush_outbox.side_effect = RuntimeError("database is locked")
+        stop = threading.Event()
+        waits = {"n": 0}
+
+        def fake_wait(_timeout: float) -> bool:
+            waits["n"] += 1
+            return waits["n"] > 6
+
+        stop.wait = fake_wait
+        with self.assertLogs("wm_central", level="ERROR"):
+            central_main._outbox_loop(service, stop)
+        self.assertGreaterEqual(service.publish_heartbeat.call_count, 3, "heartbeats continue after outbox errors")
+        self.assertGreaterEqual(service.flush_outbox.call_count, 5)

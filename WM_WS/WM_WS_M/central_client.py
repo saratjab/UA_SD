@@ -46,6 +46,7 @@ class CentralClient:
         self.last_auth_failure: str | None = None
         self.station_key: tuple[int, str] | None = None
         self.renew_key = False
+        self.last_token_fingerprint: str | None = None
         self.port = port
         self.ws_id = ws_id
         self.location = location
@@ -116,8 +117,12 @@ class CentralClient:
             LOGGER.error("Cannot answer the AUTH_CHALLENGE: %s", exc)
             self.last_auth_failure = "malformed_challenge"
             return False
+        self.last_token_fingerprint = security.token_fingerprint(credential)
+        LOGGER.info("Answering WM_Central's challenge for %s with WM_Registry token #%s", self.ws_id,
+                    self.last_token_fingerprint)
         protocol.send_message(sock, protocol.auth_response_message(self.ws_id, proof))
-        feed().record("OUT", "WM_Central", "AUTH_RESPONSE", ws_id=self.ws_id, detail="HMAC proof (no secret sent)")
+        feed().record("OUT", "WM_Central", "AUTH_RESPONSE", ws_id=self.ws_id,
+                      detail=f"HMAC proof with token #{self.last_token_fingerprint} (no secret sent)")
         response = protocol.receive_message(sock)
         if response.get("type") == protocol.AUTH_OK and response.get("ws_id") == self.ws_id:
             key, key_version = response.get("key"), response.get("key_version")
@@ -152,6 +157,11 @@ class CentralClient:
                       detail=describe_auth_failure(reason) or reason)
         LOGGER.error("WM_Central rejected authentication of %s: %s (%s)", self.ws_id, reason,
                      describe_auth_failure(reason))
+        if reason == "bad_proof":
+            LOGGER.error("The proof used WM_Registry token #%s. If that is not the token the last registration or "
+                         "'Get new token' printed, another Monitor with WS ID %s replaced it, or this Monitor read "
+                         "an old credential file: run only one Monitor per station", self.last_token_fingerprint,
+                         self.ws_id)
         return False
 
     @property

@@ -195,7 +195,10 @@ def _outbox_loop(service: CentralKafkaService, stop: threading.Event) -> None:
         if stop.wait(1.0):
             return
         ticks += 1
-        service.flush_outbox()
+        try:
+            service.flush_outbox()
+        except Exception:
+            LOGGER.exception("Could not flush the Central outbox; retrying in 1 s")
 
 
 if __name__ == "__main__":

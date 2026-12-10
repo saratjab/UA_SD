@@ -94,6 +94,23 @@ class MonitorRegistrationTests(unittest.TestCase):
         self.register_and_authenticate()
         self.assertNotEqual(first, self.store.credential("WS_M"))
 
+    def test_stale_credential_file_after_registration_does_not_cause_bad_proof(self) -> None:
+        self.register_and_authenticate()
+        old = self.store.path.read_text()
+        self.monitor.registry_unregister()
+        self.monitor.registry_register()
+        self.store.path.write_text(old)  
+        self.assertTrue(self.monitor.authenticate_now()["authenticated"])
+        self.assertNotIn("bad_proof", self.audit_reasons())
+
+    def test_credential_store_reads_the_file_when_this_process_has_not_saved_it(self) -> None:
+        self.register_and_authenticate()
+        fresh = CredentialStore(self.store.path)
+        self.assertEqual(fresh.token("WS_M"), self.store.token("WS_M"))
+        self.assertEqual(fresh.credential("WS_M"), self.store.credential("WS_M"))
+        fresh.delete()
+        self.assertIsNone(fresh.load())
+
     def test_rejected_credential_blocks_until_the_menu_is_used(self) -> None:
         self.register_and_authenticate()
         self.client.close()
