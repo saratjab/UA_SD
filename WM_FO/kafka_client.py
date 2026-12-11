@@ -81,12 +81,14 @@ class FieldOperator:
         self._central_started_at: str | None = None
         self._central_down_monotonic: float | None = None
         self._outages: list[dict[str, Any]] = []
+        self._catch_up_logged = False
 
     def worker(self, bootstrap: str, consumer: Any | None = None) -> KafkaWorker:
         return KafkaWorker(bootstrap, self._consumer_group_id,
                            [OPERATOR_EVENTS], self.handle_bytes, consumer,
                            auto_offset_reset="latest",
-                           group_instance_id=f"{self._consumer_group_id}-instance")
+                           group_instance_id=f"{self._consumer_group_id}-instance",
+                           commit_asynchronously=True)
 
 
     @property
@@ -130,7 +132,12 @@ class FieldOperator:
     def _on_central_heartbeat(self, message: dict[str, Any]) -> None:
         age = _age_seconds(message.get("timestamp"))
         if age is None or age > self.heartbeat_timeout:
-            return 
+            if age is not None and not self._catch_up_logged:
+                self._catch_up_logged = True
+                LOGGER.info("Catching up on messages WM_Central sent while %s was offline (oldest heartbeat %.0f s "
+                            "old); Central is shown as reachable once a live heartbeat arrives",
+                            self.operator_id, age)
+            return
         started_at = (message.get("payload") or {}).get("central_started_at")
         now = time.monotonic()
         with self._lock:

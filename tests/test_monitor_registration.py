@@ -69,6 +69,65 @@ class MonitorRegistrationTests(unittest.TestCase):
         self.assertTrue(self.monitor.authenticate_now()["authenticated"])
         return result
 
+    def restarted_monitor(self, **config_changes) -> tuple[WateringStationMonitor, CentralClient]:
+        config = MonitorConfig(ws_id="WS_M", central_host="127.0.0.1", central_port=self.central.port,
+                               engine_host="127.0.0.1", engine_port=0, engine_hello_timeout=0.2,
+                               health_interval=0.05, health_timeout=0.2, location="Alicante", **config_changes)
+        store = CredentialStore(self.store.path)
+        client = CentralClient("127.0.0.1", self.central.port, "WS_M", "Alicante", ssl_context=client_context(),
+                               credential_provider=lambda: store.token("WS_M"))
+        self.addCleanup(client.close)
+        monitor = WateringStationMonitor(
+            config, client, MagicMock(),
+            registry_client=RegistryClient(f"https://127.0.0.1:{self.registry.port}", client_context(), timeout=5),
+            credential_store=store, enrollment_token=TOKEN)
+        return monitor, client
+
+    def test_registered_station_waits_for_login_after_a_restart(self) -> None:
+        self.register_and_authenticate()
+        self.assertTrue(self.monitor.registration_status()["logged_in"])
+        self.client.close()
+        monitor, client = self.restarted_monitor()
+        status = monitor.registration_status()
+        self.assertTrue(status["registered"])
+        self.assertFalse(status["logged_in"], "the console must open on the Log in screen")
+        self.assertFalse(monitor._ensure_central_registration())
+        self.assertIsNone(client.sock, "no connection to WM_Central before Login")
+        self.assertTrue(monitor.authenticate_now()["authenticated"])
+        self.assertTrue(monitor.registration_status()["logged_in"])
+        self.assertEqual(self.state.status_of("WS_M"), StationStatus.AVAILABLE)
+
+    def test_auto_login_connects_a_registered_station_at_start_up(self) -> None:
+        self.register_and_authenticate()
+        self.client.close()
+        monitor, _client = self.restarted_monitor(auto_login=True)
+        self.assertTrue(monitor.registration_status()["logged_in"])
+        self.assertTrue(monitor._ensure_central_registration())
+
+    def test_new_registration_lands_on_login_not_the_dashboard(self) -> None:
+        self.assertTrue(self.monitor.registry_register()["ok"])
+        status = self.monitor.registration_status()
+        self.assertTrue(status["registered"])
+        self.assertFalse(status["logged_in"])
+
+    def test_logout_closes_the_session_until_the_next_login(self) -> None:
+        self.register_and_authenticate()
+        result = self.monitor.logout()
+        self.assertEqual({k: result[k] for k in ("ok", "logged_in")}, {"ok": True, "logged_in": False})
+        status = self.monitor.registration_status()
+        self.assertTrue(status["registered"], "logging out keeps the registration")
+        self.assertFalse(status["logged_in"])
+        self.assertIsNone(self.client.sock)
+        self.assertFalse(self.monitor._ensure_central_registration(), "no automatic reconnect after logout")
+        self.assertIsNone(self.client.sock)
+        self.assertTrue(self.monitor.authenticate_now()["authenticated"])
+        self.assertTrue(self.monitor.registration_status()["logged_in"])
+
+    def test_menu_option_6_logs_out(self) -> None:
+        self.register_and_authenticate()
+        self.assertTrue(menu.execute_choice("6", self.monitor))
+        self.assertFalse(self.monitor.registration_status()["logged_in"])
+
     def test_register_authenticate_and_unregister(self) -> None:
         result = self.monitor.registry_register()
         self.assertEqual({k: result[k] for k in ("ok", "registered", "location", "authenticated")},

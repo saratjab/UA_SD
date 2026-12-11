@@ -320,7 +320,6 @@ details.collapsible[open] > summary .chev { transform: rotate(90deg); }
 .chip.s-SKIPPED, .chip.s-SEND_FAILED { background: var(--bad-soft); color: var(--bad); }
 @media (prefers-reduced-motion: reduce) { .chip.s-SENT::before, .chip.s-RUNNING::before { animation: none; } }
 
-/* ---------- Monitor: registration page and station panel ---------- */
 .small { font-size: 12.5px; }
 .no-margin { margin: 0; }
 .align-start { align-items: start; }
@@ -330,6 +329,8 @@ details.collapsible[open] > summary .chev { transform: rotate(90deg); }
 .register-card { padding: 28px; gap: 18px; }
 .register-title { font-size: 21px; margin: 4px 0 6px; }
 .register-lead { margin: 0; font-size: 13px; }
+.auth-tabs { display: flex; }
+.auth-tabs button { flex: 1; }
 .small-caps { font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; }
 .register-meta { padding-top: 14px; border-top: 1px solid var(--line); font-size: 12px; }
 .station-head { display: flex; flex-direction: column; gap: 22px; }

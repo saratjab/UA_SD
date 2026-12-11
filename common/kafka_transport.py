@@ -20,7 +20,6 @@ except ImportError:
     KafkaException = Exception
 
     class TopicPartition:  
-        """Small test-time stand-in; production uses confluent-kafka's class."""
         def __init__(self, topic: str, partition: int, offset: int = -1001) -> None:
             self.topic, self.partition, self.offset = topic, partition, offset
 
@@ -30,8 +29,7 @@ class KafkaUnavailable(RuntimeError):
 
 
 class KafkaConfigurationError(ValueError):
-    """Kafka client security settings are incomplete or inconsistent."""
-
+    pass
 
 def _validate_ca_trust(ca_location: str, ca_pem: str) -> None:
     try:
@@ -44,12 +42,6 @@ def _validate_ca_trust(ca_location: str, ca_pem: str) -> None:
 
 
 def kafka_security_config(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """Build the shared librdkafka security config without logging secrets.
-
-    Local development defaults to PLAINTEXT. SASL_SSL always verifies both
-    the certificate chain and the broker hostname; custom CAs can be supplied
-    by path or as PEM text in an environment secret.
-    """
     values = os.environ if environ is None else environ
     require_raw = values.get("KAFKA_REQUIRE_SECURITY", "false").strip().lower()
     if require_raw not in {"1", "true", "yes", "0", "false", "no"}:
@@ -101,9 +93,6 @@ def kafka_security_config(environ: Mapping[str, str] | None = None) -> dict[str,
 
 
 class KafkaPublisher:
-    """Kafka producer. With a ``cipher`` (Release 2) station-channel messages
-    are sealed with the station's AES-256-GCM key at send time, so a message
-    waiting in an outbox is always encrypted with the key valid when it leaves."""
 
     def __init__(self, bootstrap_servers: str, producer: Any | None = None, *, cipher: Any | None = None) -> None:
         self.cipher = cipher
@@ -132,12 +121,7 @@ class KafkaPublisher:
         return key
 
     def publish_nowait(self, topic: str, message: dict[str, Any], *, key: str | None = None) -> bool:
-        """Best-effort send for replaceable data such as telemetry.
 
-        Never blocks on the broker and never raises for delivery problems: a
-        lost progress sample is superseded by the next one, while a blocked
-        caller (the irrigation loop) would be a real fault.
-        """
         key = self._partition_key(topic, message, key)
         def report(err: Any, _msg: Any) -> None:
             if err:
@@ -171,18 +155,11 @@ class KafkaPublisher:
 
 
 class KafkaWorker:
-    """Manual-commit polling loop. Handler success is the commit boundary.
 
-    Committing offset N also commits everything before it, so a failed record
-    must be retried *before* later records are processed: on failure the
-    consumer seeks back to it. A record that keeps failing (a bug, not a
-    transient outage) is skipped after MAX_HANDLER_ATTEMPTS so it cannot
-    block its partition forever; the skip is logged as an error.
-    """
 
     MAX_HANDLER_ATTEMPTS = 5
     MAX_RETRY_DELAY_SECONDS = 5.0
-    def __init__(self, bootstrap_servers: str, group_id: str, topics: list[str], handler: Callable[[bytes], bool], consumer: Any | None = None, *, auto_offset_reset: str = "earliest", group_instance_id: str | None = None) -> None:
+    def __init__(self, bootstrap_servers: str, group_id: str, topics: list[str], handler: Callable[[bytes], bool], consumer: Any | None = None, *, auto_offset_reset: str = "earliest", group_instance_id: str | None = None, commit_asynchronously: bool = False) -> None:
         if consumer is None:
             if Consumer is None:
                 raise KafkaUnavailable("confluent-kafka is not installed")
@@ -195,6 +172,7 @@ class KafkaWorker:
         self._consumer, self._topics, self._handler = consumer, topics, handler
         self._group_id = group_id
         self._auto_offset_reset = auto_offset_reset
+        self._commit_asynchronously = commit_asynchronously
         self._running = False
         self._assignment_logged = False
         self._failed_attempts: dict[tuple[Any, Any, Any], int] = {}
@@ -209,13 +187,7 @@ class KafkaWorker:
         LOGGER.info("Kafka consumer subscribed group=%s topics=%s", self._group_id, self._topics)
 
     def wait_until_assigned(self, timeout: float = 10.0) -> bool:
-        """Wait for assignment and explicitly establish a latest start offset.
 
-        ``position()`` reports the last consumed offset + 1 and can remain
-        OFFSET_INVALID on an idle partition. For FO's fresh latest group, use
-        the broker high watermark and seek there instead of mistaking assignment
-        for completed offset resolution.
-        """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             assignment = self._consumer.assignment()
@@ -284,7 +256,7 @@ class KafkaWorker:
         position = (msg.topic(), msg.partition(), msg.offset())
         if handled:
             self._failed_attempts.pop(position, None)
-            self._consumer.commit(message=msg, asynchronous=False)
+            self._consumer.commit(message=msg, asynchronous=self._commit_asynchronously)
             return True
 
         attempts = self._failed_attempts.get(position, 0) + 1

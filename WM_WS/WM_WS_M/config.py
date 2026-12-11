@@ -25,6 +25,7 @@ class MonitorConfig:
     enrollment_token: str | None = None
     auto_renew_token: bool = True
     auto_register: bool = False
+    auto_login: bool = False
     tls: TLSSettings = field(default_factory=lambda: TLSSettings(require=False))
 
 
@@ -90,6 +91,10 @@ def build_parser() -> argparse.ArgumentParser:
                         default=_env_bool("WS_AUTO_REGISTER", False),
                         help="Register in WM_Registry at start-up without interaction when "
                              "REGISTRY_ENROLLMENT_TOKEN and --location are set (default: $WS_AUTO_REGISTER or false)")
+    parser.add_argument("--auto-login", action=argparse.BooleanOptionalAction,
+                        default=_env_bool("WS_AUTO_LOGIN", False),
+                        help="Log in to WM_Central at start-up when a credential is already stored, without "
+                             "waiting for the Login button / menu option 3 (default: $WS_AUTO_LOGIN or false)")
     parser.add_argument("--ca-cert", default=None,
                         help="CA certificate that signed Central/Registry (overrides $WM_CA_LOCATION)")
     return parser
@@ -128,5 +133,6 @@ def parse_args(argv: list[str] | None = None) -> MonitorConfig:
         enrollment_token=os.environ.get("REGISTRY_ENROLLMENT_TOKEN") or None,
         auto_renew_token=args.auto_renew_token,
         auto_register=args.auto_register,
+        auto_login=args.auto_login,
         tls=tls,
     )

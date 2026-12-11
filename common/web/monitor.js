@@ -16,8 +16,53 @@
   const chip = (cls, text) => el("span", { class: "chip " + cls, text });
 
   let lastRegistered = null;
+  let lastAuthKey = null;
   let locationEdited = false;
   let registerPrefilled = false;
+  let authTab = "register";
+  let lastReg = {};
+
+  function showTab(tab) {
+    authTab = tab;
+    $("#tab-register").setAttribute("aria-pressed", String(tab === "register"));
+    $("#tab-login").setAttribute("aria-pressed", String(tab === "login"));
+    $("#register-pane").hidden = tab !== "register";
+    $("#login-pane").hidden = tab !== "login";
+  }
+  $("#tab-register").addEventListener("click", () => showTab("register"));
+  $("#tab-login").addEventListener("click", () => showTab("login"));
+  $("#goto-login").addEventListener("click", () => showTab("login"));
+
+  function renderAuth(s, reg) {
+    const registered = Boolean(reg.registered);
+    const key = registered ? "login" : "register";
+    if (key !== lastAuthKey) { showTab(key); lastAuthKey = key; }
+    $("#register-form").hidden = registered;
+    $("#register-done").hidden = !registered;
+    $("#register-done-location").textContent = registered && reg.location ? " at " + reg.location : "";
+    if (!registered) renderRegister(s, reg);
+    else kv($("#register-meta"), [
+      ["WM_Registry", reg.registry_url || "not configured", "mono"],
+      ["WM_Central", s.central_address, "mono"],
+      ["Engine", s.engine.connected ? "connected" : "waiting for WM_WS_E on port " + s.engine_port],
+    ]);
+
+    const token = reg.token || {};
+    const needsToken = registered && (token.state === "EXPIRED" || token.state === "NONE" || !token.state);
+    $("#login-submit").disabled = !registered;
+    $("#login-token").hidden = !needsToken;
+    $("#login-token").disabled = !reg.registry_url;
+    $("#login-lead").textContent = registered
+      ? "Log in authenticates the station with WM_Central over the TLS socket (challenge-response with the credential from WM_Registry) and receives the station's encryption key."
+      : "Register this station first: WM_Central rejects stations that are not registered in WM_Registry.";
+    kv($("#login-kv"), registered ? [
+      ["Station ID", s.ws_id, "mono"],
+      ["Location", s.location || "—"],
+      ["WM_Central", s.central_address, "mono"],
+      ["Auth token", tokenText(token), "mono token-left"],
+    ] : []);
+    lastToken = registered ? token : null;
+  }
 
   function renderRegister(s, reg) {
     if (!registerPrefilled || !$("#register-location").value) {
@@ -56,8 +101,9 @@
         return;
       }
       $("#register-token").value = "";
-      WM.toast("Station registered", "ok", result.authenticated ? "Authenticated with WM_Central"
-        : (result.message || "WM_Registry issued a token. Press \"Authenticate with Central\" to use it."));
+      $("#login-error").textContent = "";
+      showTab("login");
+      WM.toast("Station registered", "ok", "WM_Registry issued a token. Now log in to WM_Central.");
     } catch (error) {
       $("#register-error").textContent = describeError(error.message);
     } finally {
@@ -160,19 +206,22 @@
     return "valid " + Math.ceil(left) + " s more (TTL " + token.ttl_seconds + " s, until " + WM.time(token.expires_at) + ")";
   }
   setInterval(() => {   
-    const cell = document.querySelector("#registry-kv .token-left");
-    if (cell && lastToken) cell.textContent = tokenText(lastToken);
+    document.querySelectorAll("#registry-kv .token-left, #login-kv .token-left").forEach((cell) => {
+      if (lastToken) cell.textContent = tokenText(lastToken);
+    });
   }, 1000);
 
   function render(s) {
     const reg = s.registration || {};
+    lastReg = reg;
     const registered = Boolean(reg.registered);
-    $("#register-view").hidden = registered;
-    $("#panel-view").hidden = !registered;
-    if (registered) renderPanel(s, reg);
+    const loggedIn = registered && Boolean(reg.logged_in);
+    $("#auth-view").hidden = loggedIn;
+    $("#panel-view").hidden = !loggedIn;
+    if (loggedIn) renderPanel(s, reg);
     else {
-      replace($("#overall"), [chip("bad", "Not registered")]);
-      renderRegister(s, reg);
+      replace($("#overall"), [registered ? chip("warn", "Not logged in") : chip("bad", "Not registered")]);
+      renderAuth(s, reg);
     }
     if (lastRegistered === true && !registered) {
       registerPrefilled = false;
@@ -213,6 +262,31 @@
       button.disabled = false;
     }
   }
+  $("#login-submit").addEventListener("click", async (e) => {
+    const button = e.currentTarget;
+    $("#login-error").textContent = "";
+    button.disabled = true;
+    button.textContent = "Logging in…";
+    try {
+      const result = await WM.api("api/central/authenticate", { method: "POST", body: {} });
+      if (result && result.ok === false) $("#login-error").textContent = describeError(result.error);
+      else WM.toast("Logged in", "ok", "Authenticated with WM_Central over TLS");
+    } catch (error) {
+      $("#login-error").textContent = describeError(error.message);
+    } finally {
+      button.disabled = !lastReg.registered;
+      button.textContent = "Log in to WM_Central";
+    }
+  });
+  $("#login-token").addEventListener("click", async (e) => {
+    $("#login-error").textContent = "";
+    await action(e.currentTarget, "api/registry/token", "New token from WM_Registry");
+  });
+  $("#central-logout").addEventListener("click", async (e) => {
+    const button = e.currentTarget;
+    const yes = await WM.confirm({ title: "Log out " + wsId + "?", message: "The session with WM_Central is closed and the station goes offline (new waterings are refused) until it logs in again. The registration and credential are kept.", confirmText: "Log out" });
+    if (yes) action(button, "api/central/logout", "Logged out from WM_Central");
+  });
   $("#central-authenticate").addEventListener("click", (e) => action(e.currentTarget, "api/central/authenticate", "Authenticated with WM_Central"));
   $("#registry-token").addEventListener("click", (e) => action(e.currentTarget, "api/registry/token", "New token from WM_Registry"));
   $("#registry-unregister").addEventListener("click", async (e) => {

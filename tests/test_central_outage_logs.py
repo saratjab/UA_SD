@@ -1,9 +1,3 @@
-"""WS and FO side of the Release 1 resilience fixes.
-
-The professor's test: WM_Central crashes while a WS waters / an FO waits. The
-WS must keep a visible trace of the outage after Central is back, and the FO
-must say "Unable to connect to WM_Central" and later receive its result.
-"""
 from __future__ import annotations
 
 import socket
@@ -46,7 +40,6 @@ class HeartbeatClientTests(unittest.TestCase):
         self.assertTrue(client.heartbeat())
         thread.join(timeout=2)
 
-        # Central vanished but the connection stays open (e.g. behind a proxy).
         with self.assertRaisesRegex(protocol.ConnectionClosedError, "no HEARTBEAT_ACK"):
             client.heartbeat()
 
@@ -67,7 +60,6 @@ class HeartbeatClientTests(unittest.TestCase):
         self.assertTrue(client.heartbeat())
         thread.join(timeout=2)
         self.assertFalse(client.heartbeat_supported)
-        # Later checks send nothing (the old Central would NACK again) and still pass.
         self.assertTrue(client.heartbeat())
         central_sock.setblocking(False)
         with self.assertRaises(BlockingIOError):
@@ -96,7 +88,6 @@ class MonitorOutageLogTests(unittest.TestCase):
         self.assertEqual(len(lost), 1)
         self.assertIn("Unable to connect to WM_Central", lost[0]["detail"])
 
-        # Still down: no new "lost" entry for every retry.
         self.assertFalse(self.monitor._ensure_central_registration())
         self.assertEqual(events(self.feed).count("CENTRAL_CONNECTION_LOST"), 1)
 
@@ -111,7 +102,6 @@ class MonitorOutageLogTests(unittest.TestCase):
 
     def test_fast_restart_is_logged_even_without_a_failed_reconnect(self) -> None:
         self.central.dropped = True
-        # Reconnect succeeds at once (Central restarted within one interval).
         original_connect = self.central.connect
 
         def connect():
@@ -190,6 +180,23 @@ class FieldOperatorCentralLivenessTests(unittest.TestCase):
     def status_requests(self) -> list[dict]:
         return [m for topic, m, _ in self.publisher.records if m["event_type"] == "IRRIGATION_STATUS_REQUEST"]
 
+    def test_backlog_of_old_heartbeats_is_explained_then_a_live_one_makes_central_reachable(self) -> None:
+        now = time.monotonic()
+        self.assertFalse(self.operator.check_central_liveness(now + 10))  
+        with self.assertLogs("WM_FO.kafka_client", level="INFO") as logs:
+            for age in (3600, 3598, 3596):
+                self.beat(age=age)
+            self.assertFalse(self.operator.central_link["ok"], "old heartbeats do not prove Central is up")
+            self.beat()
+        catching_up = [line for line in logs.output if "Catching up" in line]
+        self.assertEqual(len(catching_up), 1)
+        self.assertTrue(self.operator.central_link["ok"])
+
+    def test_fo_worker_commits_asynchronously_to_catch_up_fast(self) -> None:
+        consumer = __import__("unittest.mock", fromlist=["MagicMock"]).MagicMock()
+        worker = self.operator.worker("unused", consumer)
+        self.assertTrue(worker._commit_asynchronously)
+
     def test_central_crash_during_irrigation_then_result_after_restart(self) -> None:
         self.beat()
         request_id = self.operator.request_irrigation("WS_001", 30)
@@ -203,7 +210,6 @@ class FieldOperatorCentralLivenessTests(unittest.TestCase):
         with self.assertRaisesRegex(CentralUnavailable, "Unable to connect to WM_Central"):
             self.operator.request_irrigation("WS_002", 10)
 
-        # Central restarts: the first fresh heartbeat triggers a resync.
         self.beat("run-2")
         self.assertIn("CENTRAL_REACHABLE", events(self.feed))
         self.assertTrue(self.operator.central_link["ok"])
@@ -211,8 +217,6 @@ class FieldOperatorCentralLivenessTests(unittest.TestCase):
         asked = self.status_requests()
         self.assertEqual([m["payload"]["target_request_id"] for m in asked], [request_id])
 
-        # Central answers with the summary; the FO shows it even though its
-        # watcher already gave up.
         self.operator.mark_no_result(request_id)
         reply = envelope("IRRIGATION_COMPLETED", {"end_reason": "TIME_LIMIT", "duration_seconds": 30.0,
                                                   "accumulated_volume_liters": 6.0, "resync": True},
