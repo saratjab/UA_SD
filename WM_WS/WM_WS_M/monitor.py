@@ -28,8 +28,8 @@ UNABLE_TO_CONNECT = "Unable to connect to WM_Central."
 ENGINE_GRACE_SECONDS = 10.0   
 NOT_REGISTERED_HINT = ("WS is not registered in WM_Registry (or its credential was rejected); "
                        "use the registration menu: 1 = register, 3 = authenticate")
-AWAITING_AUTH_HINT = ("WS registered in WM_Registry; authenticate with WM_Central (menu option 3) "
-                      "before the token expires")
+AWAITING_AUTH_HINT = ("WS registered in WM_Registry; log in to WM_Central (web console \"Log in\" "
+                      "or menu option 3)")
 TOKEN_RENEW_MARGIN = 1.5
 REGISTRY_PROBE_INTERVAL = 5.0
 AUTO_REGISTER_RETRY = 10.0
@@ -56,7 +56,9 @@ class WateringStationMonitor:
         self.enrollment_token = enrollment_token
         self.auto_renew_token = bool(getattr(config, "auto_renew_token", True))
         self.auto_register = bool(getattr(config, "auto_register", False))
-        self._auto_auth = credential_store is None or credential_store.credential(config.ws_id) is not None
+        self.auto_login = bool(getattr(config, "auto_login", False))
+        self._auto_auth = credential_store is None or (
+            self.auto_login and credential_store.credential(config.ws_id) is not None)
         self._last_auto_register = float("-inf")
         self._registry_up: bool | None = None
         self._registry_checked_at: str | None = None
@@ -558,6 +560,7 @@ class WateringStationMonitor:
             "token": (self.credential_store.token_info(self.config.ws_id) if self.credential_store is not None
                       else {"state": "NONE"}),
             "auto_authentication": self._auto_auth,
+            "logged_in": has_credential and self._auto_auth,
             "auto_renew_token": self.auto_renew_token,
             "waiting_for": self.waiting_for() if not self._central_up else None,
             "last_auth_failure_text": describe_auth_failure(failure),
@@ -677,6 +680,19 @@ class WateringStationMonitor:
             LOGGER.error("Authentication with WM_Central failed: %s", error)
         return {"ok": connected, "authenticated": connected, "reason": None if connected else failure,
                 "error": error}
+
+    def logout(self) -> dict[str, Any]:
+        with self._central_lock:
+            self._auto_auth = False
+            self.central_client.close()
+            self.central_client.station_key = None
+            self._engine_key_version = None
+            self._hinted_unregistered = False
+        LOGGER.warning("WS %s logged out from WM_Central; log in again to resume service", self.config.ws_id)
+        feed().record("LOCAL", "WM_Central", "LOGGED_OUT", ws_id=self.config.ws_id,
+                      detail="station logged out; WM_Central sees it offline until it logs in again")
+        self._ensure_central_registration()
+        return {"ok": True, "logged_in": False, "message": "Logged out from WM_Central"}
 
     def _note_central_link(self, connected: bool, lost_reason: str | None) -> None:
         now_monotonic = time.monotonic()
