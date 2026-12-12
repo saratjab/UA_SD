@@ -27,9 +27,9 @@ MAX_OUTAGE_HISTORY = 10
 UNABLE_TO_CONNECT = "Unable to connect to WM_Central."
 ENGINE_GRACE_SECONDS = 10.0   
 NOT_REGISTERED_HINT = ("WS is not registered in WM_Registry (or its credential was rejected); "
-                       "use the registration menu: 1 = register, 3 = authenticate")
-AWAITING_AUTH_HINT = ("WS registered in WM_Registry; log in to WM_Central (web console \"Log in\" "
-                      "or menu option 3)")
+                       "press \"Register station\" (menu option 1), then \"Log in to WM_Central\" (menu option 3)")
+AWAITING_AUTH_HINT = ("WS registered in WM_Registry; log in to WM_Central (press \"Log in to WM_Central\" "
+                      "in the web console, or menu option 3)")
 TOKEN_RENEW_MARGIN = 1.5
 REGISTRY_PROBE_INTERVAL = 5.0
 AUTO_REGISTER_RETRY = 10.0
@@ -489,7 +489,7 @@ class WateringStationMonitor:
         result = self._request_token("requested from the menu")
         if result.get("ok"):
             result["message"] = (f"Token valid for {_seconds(result['token'].get('ttl_seconds'))} s; "
-                                 "authenticate with WM_Central now (menu option 3)")
+                                 "press \"Log in to WM_Central\" now (menu option 3)")
             LOGGER.info(result["message"])
         return result
 
@@ -629,8 +629,8 @@ class WateringStationMonitor:
             return {"ok": True, "registered": True, "location": clean, "authenticated": True, "token": token}
         self._auto_auth = False
         self._hinted_unregistered = False
-        message = (f"Registered. Token valid for {_seconds(token.get('ttl_seconds'))} s: authenticate with "
-                   "WM_Central now (menu option 3)")
+        message = (f"Registered. Token valid for {_seconds(token.get('ttl_seconds'))} s: press "
+                   "\"Log in to WM_Central\" now (menu option 3)")
         LOGGER.info(message)
         return {"ok": True, "registered": True, "location": clean, "authenticated": False, "token": token,
                 "message": message}

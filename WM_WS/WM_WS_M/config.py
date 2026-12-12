@@ -94,7 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--auto-login", action=argparse.BooleanOptionalAction,
                         default=_env_bool("WS_AUTO_LOGIN", False),
                         help="Log in to WM_Central at start-up when a credential is already stored, without "
-                             "waiting for the Login button / menu option 3 (default: $WS_AUTO_LOGIN or false)")
+                             "waiting for the \"Log in to WM_Central\" button / menu option 3 (default: $WS_AUTO_LOGIN or false)")
     parser.add_argument("--ca-cert", default=None,
                         help="CA certificate that signed Central/Registry (overrides $WM_CA_LOCATION)")
     return parser

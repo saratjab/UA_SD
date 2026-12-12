@@ -21,10 +21,10 @@ PERMANENT_AUTH_FAILURES = frozenset({"not_registered", "bad_proof", "invalid_ws_
 
 AUTH_FAILURE_TEXT = {
     "not_registered": "WM_Central denied: station not registered in WM_Registry",
-    "token_expired": "WM_Central denied: the WM_Registry token has expired; request a new token (menu option 5)",
-    "no_token": "WM_Central denied: no WM_Registry token; request a new token (menu option 5)",
+    "token_expired": "WM_Central denied: the WM_Registry token has expired; press \"Get new token\" (menu option 5)",
+    "no_token": "WM_Central denied: no WM_Registry token; press \"Get new token\" (menu option 5)",
     "bad_proof": "WM_Central denied: wrong token",
-    "keys_revoked": "WM_Central denied: the encryption keys were restored; authenticate again (menu option 3)",
+    "keys_revoked": "WM_Central denied: the encryption keys were restored; press \"Log in to WM_Central\" again (menu option 3)",
     "too_many_attempts": "WM_Central denied: too many failed attempts, station locked for a few minutes",
 }
 
@@ -100,8 +100,8 @@ class CentralClient:
             return self._auth_failed(challenge)
         if not credential:
             self.last_auth_failure = "no_token"
-            LOGGER.error("WS %s has no WM_Registry token: register it first (menu option 1) "
-                         "or request a new token (menu option 5)", self.ws_id)
+            LOGGER.error("WS %s has no WM_Registry token: register it first (\"Register station\", menu option 1) "
+                         "or press \"Get new token\" (menu option 5)", self.ws_id)
             feed().record("LOCAL", "WM_Registry", "NO_TOKEN", ws_id=self.ws_id,
                           detail=describe_auth_failure("no_token"))
             return False
