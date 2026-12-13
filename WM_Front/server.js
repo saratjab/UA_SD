@@ -14,7 +14,9 @@ const STATIC_FILES = {
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
 };
 const WS_ID = '[A-Za-z0-9_-]{1,64}';
-const API_PATH = new RegExp(`^/api/v1/(health|summary|meta|stations|stations/${WS_ID}|operators|irrigations|events|events/verify|weather|security)$`);
+const API_PATH = new RegExp(`^/api/v1/(health|summary|meta|stations|stations/${WS_ID}|operators|irrigations|events|events/verify|events/export|weather|security)$`);
+const EXPORT_PATH = '/api/v1/events/export';
+const EXPORT_DISPOSITION = /^attachment; filename="audit_[0-9TZ]{16}\.(csv|json)"$/;
 const WRITE_ROUTES = [
   ['POST', new RegExp(`^/api/v1/stations/${WS_ID}/irrigation$`)],
   ['DELETE', new RegExp(`^/api/v1/stations/${WS_ID}/irrigation$`)],
@@ -26,6 +28,7 @@ const WRITE_ROUTES = [
 ];
 const MAX_QUERY = 512;
 const MAX_UPSTREAM_BYTES = 2 * 1024 * 1024;
+const MAX_EXPORT_BYTES = 8 * 1024 * 1024;
 const MAX_BODY_BYTES = 16 * 1024;
 const SESSION_COOKIE = 'wm_session';
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
@@ -104,11 +107,7 @@ function parseJson(buffer) {
   return value;
 }
 
-/**
- * Admin sessions: the admin token typed at sign-in stays on this server, keyed
- * by a random session id sent to the browser as an HttpOnly cookie. Browser
- * scripts never hold a token.
- */
+
 class SessionStore {
   constructor(now = Date.now) {
     this.now = now;
@@ -176,7 +175,7 @@ function createFrontServer(config, log = console) {
     files[route] = [fs.readFileSync(path.join(PUBLIC_DIR, name)), type];
   }
 
-  function upstreamRequest(req, { method, pathname, token, body, idempotent }) {
+  function upstreamRequest(req, { method, pathname, token, body, idempotent, maxBytes = MAX_UPSTREAM_BYTES }) {
     return new Promise((resolve, reject) => {
       const headers = {
         Accept: 'application/json',
@@ -203,7 +202,7 @@ function createFrontServer(config, log = console) {
         let size = 0;
         response.on('data', (chunk) => {
           size += chunk.length;
-          if (size > MAX_UPSTREAM_BYTES) {
+          if (size > maxBytes) {
             response.destroy(new Error('upstream response too large'));
             return;
           }
@@ -212,6 +211,8 @@ function createFrontServer(config, log = console) {
         response.on('end', () => resolve({
           status: response.statusCode || 502,
           type: String(response.headers['content-type'] || ''),
+          disposition: String(response.headers['content-disposition'] || ''),
+          truncated: response.headers['x-wm-truncated'] === '1',
           body: Buffer.concat(chunks),
         }));
         response.on('error', reject);
@@ -225,11 +226,17 @@ function createFrontServer(config, log = console) {
   async function forward(req, res, options) {
     try {
       const answer = await upstreamRequest(req, options);
-      if (!answer.type.startsWith('application/json')) {
+      const csv = options.exportFile && answer.type.startsWith('text/csv');
+      if (!answer.type.startsWith('application/json') && !csv) {
         send(res, 502, { error: 'api_central_bad_response' });
         return null;
       }
-      send(res, answer.status, answer.body);
+      const extra = {};
+      if (options.exportFile && answer.status === 200 && EXPORT_DISPOSITION.test(answer.disposition)) {
+        extra['Content-Disposition'] = answer.disposition;
+        if (answer.truncated) extra['X-WM-Truncated'] = '1';
+      }
+      send(res, answer.status, answer.body, csv ? 'text/csv; charset=utf-8' : undefined, extra);
       return answer;
     } catch (err) {
       log.warn(`API_Central request failed: ${err.message}`);
@@ -365,9 +372,12 @@ function createFrontServer(config, log = console) {
           send(res, 404, { error: 'not_found' });
           return;
         }
-        const session = url.pathname === '/api/v1/events' ? sessions.get(parseCookies(req.headers.cookie)[SESSION_COOKIE]) : null;
+        const exportFile = url.pathname === EXPORT_PATH;
+        const withSession = url.pathname === '/api/v1/events' || exportFile;
+        const session = withSession ? sessions.get(parseCookies(req.headers.cookie)[SESSION_COOKIE]) : null;
         forward(req, res, { method: 'GET', pathname: url.pathname + url.search,
-          token: session ? session.token : config.readToken });
+          token: session ? session.token : config.readToken,
+          exportFile, maxBytes: exportFile ? MAX_EXPORT_BYTES : MAX_UPSTREAM_BYTES });
         return;
       }
       const allowed = WRITE_ROUTES.some(([method, pattern]) => method === req.method && pattern.test(url.pathname));

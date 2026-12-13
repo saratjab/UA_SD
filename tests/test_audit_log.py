@@ -89,6 +89,35 @@ class AuditStoreTests(AuditTestCase):
             with self.assertRaises(sqlite3.IntegrityError):
                 conn.execute("UPDATE audit_log SET outcome = 'SUCCESS'")
 
+    def record_at(self, ts: str, action: str, ws_id: str | None = None) -> None:
+        with mock.patch("WM_Central.audit._now", return_value=ts):
+            self.db.audit.record("AUTH", action, "FAILURE", ws_id=ws_id)
+
+    def test_query_by_time_range_and_exact_action(self) -> None:
+        self.record_at("2026-12-12T23:59:59.999Z", "AUTH_FAILED", "WS_1")
+        self.record_at("2026-12-13T10:00:00.000Z", "AUTH_FAILED", "WS_1")
+        self.record_at("2026-12-13T10:30:00.000Z", "AUTH_LOCKOUT", "WS_1")
+        self.record_at("2026-12-14T00:00:00.000Z", "AUTH_FAILED", "WS_2")
+        day = self.entries(since="2026-12-13T00:00:00.000Z", until="2026-12-13T23:59:59.999Z")
+        self.assertEqual([e["ts"] for e in day], ["2026-12-13T10:30:00.000Z", "2026-12-13T10:00:00.000Z"])
+        edge = self.entries(since="2026-12-13T10:00:00.000Z", until="2026-12-13T10:00:00.000Z")
+        self.assertEqual(len(edge), 1, "both bounds are inclusive")
+        self.assertEqual([e["action"] for e in self.entries(action="AUTH_LOCKOUT")], ["AUTH_LOCKOUT"])
+        self.assertEqual(self.entries(action="AUTH_LOCK"), [], "action is an exact match, not a prefix")
+        self.assertEqual(self.db.audit.actions(), ["AUTH_FAILED", "AUTH_LOCKOUT"])
+
+    def test_parse_query_time(self) -> None:
+        from WM_Central.audit import parse_query_time
+        self.assertEqual(parse_query_time("2026-12-13"), "2026-12-13T00:00:00.000Z")
+        self.assertEqual(parse_query_time("2026-12-13", end_of_day=True), "2026-12-13T23:59:59.999Z")
+        self.assertEqual(parse_query_time("2026-12-13T10:00:00+01:00"), "2026-12-13T09:00:00.000Z")
+        self.assertEqual(parse_query_time("2026-12-13T10:00:00 01:00"), "2026-12-13T09:00:00.000Z",
+                         "an unencoded '+' arrives as a space")
+        self.assertEqual(parse_query_time("2026-12-13T10:00"), "2026-12-13T10:00:00.000Z")
+        self.assertIsNone(parse_query_time(""))
+        with self.assertRaises(ValueError):
+            parse_query_time("yesterday")
+
     def test_jsonl_copy_for_external_tools(self) -> None:
         path = self.tmp / "logs" / "audit.jsonl"
         self.db.audit.set_jsonl_path(path)

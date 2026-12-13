@@ -2,8 +2,12 @@ from __future__ import annotations
 
 from common import messages
 
+import csv
 import hmac
+import io
+import json
 import logging
+import re
 from datetime import datetime, timezone
 from http import HTTPStatus
 from typing import Any
@@ -14,7 +18,7 @@ from common.event_panel import feed
 from common.security import valid_ws_id
 
 from . import admin_api
-from .audit import API, OUTCOMES, WEATHER, Actor
+from .audit import API, OUTCOMES, WEATHER, Actor, parse_query_time
 from .audit_text import describe
 from .database import CENTRAL_OPERATOR_ID, location_key
 from .models import StationStatus
@@ -144,7 +148,10 @@ def _get(owner: Any, handler: Any, segments: list[str], query: dict[str, str], s
     elif segments == ["meta"]:
         handler._reply(HTTPStatus.OK, {"categories": list(CATEGORIES), "outcomes": sorted(OUTCOMES),
                                        "stations": [row["station_id"] for row in admin_api._station_rows(owner)],
-                                       "operators": [o["operator_id"] for o in operator_rows(owner) if o["seen"]]})
+                                       "operators": [o["operator_id"] for o in operator_rows(owner) if o["seen"]],
+                                       "actions": owner._service.db.audit.actions()})
+    elif segments == ["events", "export"]:
+        _export(owner, handler, query, scope)
     elif segments == ["events", "verify"]:
         handler._reply(HTTPStatus.OK, owner._service.db.audit.verify())
     elif segments == ["summary"]:
@@ -255,22 +262,53 @@ def _summary(owner: Any) -> dict[str, Any]:
     }
 
 
-def _events(owner: Any, query: dict[str, str], with_ip: bool = False) -> dict[str, Any]:
-    try:
-        limit = max(1, min(int(query.get("limit", str(EVENTS_DEFAULT_LIMIT))), EVENTS_MAX_LIMIT))
-        after = int(query["after"]) if query.get("after") else None
-        before = int(query["before"]) if query.get("before") else None
-    except ValueError as exc:
-        raise ValueError("limit, after and before must be whole numbers") from exc
+ACTION_PATTERN = re.compile(r"^[A-Z0-9_]{1,64}$")
+EXPORT_MAX_ROWS = 5000
+EXPORT_SCAN_MAX = 100_000
+EXPORT_FORMATS = ("csv", "json")
+EXPORT_COLUMNS = ("audit_id", "ts", "category", "action", "outcome", "actor_type", "actor_id", "ws_id")
+
+
+def _event_filters(query: dict[str, str]) -> dict[str, Any]:
+    """Validate the audit-log filters shared by ``/events`` and ``/events/export``."""
     category = query.get("category") or None
     if category is not None and category not in CATEGORIES:
         raise ValueError("unknown category")
     outcome = query.get("outcome") or None
     if outcome is not None and outcome not in OUTCOMES:
         raise ValueError("unknown outcome")
-    everything = query.get("all") in {"1", "true", "yes"} or outcome is not None
-    filters = {"ws_id": query.get("ws_id") or None, "category": category, "outcome": outcome,
-               "actor": query.get("actor") or None, "outcomes": None if everything else PROBLEM_OUTCOMES}
+    action = query.get("action") or None
+    if action is not None and not ACTION_PATTERN.match(action):
+        raise ValueError("action must be an event name such as AUTH_FAILED")
+    since = parse_query_time(query.get("from"))
+    until = parse_query_time(query.get("to"), end_of_day=True)
+    if since and until and since > until:
+        raise ValueError("'from' must not be later than 'to'")
+    everything = query.get("all") in {"1", "true", "yes"} or outcome is not None or action is not None
+    return {"ws_id": query.get("ws_id") or None, "category": category, "outcome": outcome, "action": action,
+            "actor": query.get("actor") or None, "since": since, "until": until,
+            "outcomes": None if everything else PROBLEM_OUTCOMES}
+
+
+def _whole_number(query: dict[str, str], name: str) -> int | None:
+    value = query.get(name)
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise ValueError("limit, after and before must be whole numbers") from exc
+
+
+def _text_match(entry: dict[str, Any], text: str) -> bool:
+    haystack = " ".join(str(entry.get(k) or "") for k in ("message", "action", "ws_id", "actor_id")).lower()
+    return text in haystack
+
+
+def _events(owner: Any, query: dict[str, str], with_ip: bool = False) -> dict[str, Any]:
+    limit = max(1, min(_whole_number(query, "limit") or EVENTS_DEFAULT_LIMIT, EVENTS_MAX_LIMIT))
+    after, before = _whole_number(query, "after"), _whole_number(query, "before")
+    filters = _event_filters(query)
     log = owner._service.db.audit
     text = (query.get("q") or "").strip().lower()
     if not text:
@@ -284,8 +322,7 @@ def _events(owner: Any, query: dict[str, str], with_ip: bool = False) -> dict[st
             scanned += len(batch)
             for raw in batch:
                 entry = public_entry(raw, with_ip)
-                haystack = " ".join(str(entry.get(k) or "") for k in ("message", "action", "ws_id", "actor_id")).lower()
-                if text in haystack:
+                if _text_match(entry, text):
                     entries.append(entry)
                     if len(entries) >= limit:
                         break
@@ -295,6 +332,74 @@ def _events(owner: Any, query: dict[str, str], with_ip: bool = False) -> dict[st
                 cursor = batch[-1]["audit_id"]
     return {"entries": entries, "counts": log.counts(),
             "oldest": min((e["audit_id"] for e in entries), default=None)}
+
+
+def _export_rows(owner: Any, query: dict[str, str], with_ip: bool) -> tuple[list[dict[str, Any]], bool]:
+    """Matching entries, oldest first, at most ``EXPORT_MAX_ROWS``; the flag says whether more matched."""
+    filters = _event_filters(query)
+    cursor = _whole_number(query, "after") or 0
+    before = _whole_number(query, "before")
+    text = (query.get("q") or "").strip().lower()
+    log = owner._service.db.audit
+    rows: list[dict[str, Any]] = []
+    scanned = 0
+    while scanned < EXPORT_SCAN_MAX:
+        batch = log.query(limit=EVENTS_MAX_LIMIT, after=cursor, before=before, **filters)
+        if not batch:
+            return rows, False
+        scanned += len(batch)
+        for raw in batch:
+            entry = public_entry(raw, with_ip)
+            if text and not _text_match(entry, text):
+                continue
+            if len(rows) >= EXPORT_MAX_ROWS:
+                return rows, True
+            if with_ip:
+                entry["hash"] = raw["hash"]
+            rows.append(entry)
+        cursor = batch[-1]["audit_id"]
+    return rows, True
+
+
+def _export(owner: Any, handler: Any, query: dict[str, str], scope: str) -> None:
+    fmt = (query.get("format") or "csv").lower()
+    if fmt not in EXPORT_FORMATS:
+        raise ValueError("format must be csv or json")
+    with_ip = scope == ADMIN
+    rows, truncated = _export_rows(owner, query, with_ip)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    applied = {key: value for key, value in query.items()
+               if key in {"ws_id", "category", "outcome", "action", "actor", "from", "to", "q", "all",
+                          "after", "before"} and value}
+    if fmt == "json":
+        body = json.dumps({"exported_at": _now(), "filters": applied, "count": len(rows), "truncated": truncated,
+                           "continue_after": rows[-1]["audit_id"] if truncated and rows else None,
+                           "entries": rows}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        content_type = "application/json; charset=utf-8"
+    else:
+        out = io.StringIO()
+        columns = EXPORT_COLUMNS + (("source_ip",) if with_ip else ()) + ("message", "details")
+        columns += ("hash",) if with_ip else ()
+        writer = csv.writer(out)
+        writer.writerow(columns)
+        for row in rows:
+            writer.writerow([_csv_cell(json.dumps(row["details"], ensure_ascii=False, sort_keys=True)
+                                       if name == "details" else row.get(name)) for name in columns])
+        body = out.getvalue().encode("utf-8")
+        content_type = "text/csv; charset=utf-8"
+    owner._state.audit(API, "AUDIT_EXPORT", "INFO", actor=_actor(handler, scope), format=fmt, rows=len(rows),
+                       truncated=truncated or None, filters=applied or None)
+    headers = {"Content-Disposition": f'attachment; filename="audit_{stamp}.{fmt}"'}
+    if truncated:
+        headers["X-WM-Truncated"] = "1"
+    handler._reply_raw(HTTPStatus.OK, body, content_type, headers)
+
+
+def _csv_cell(value: Any) -> Any:
+    """Neutralise spreadsheet formulas (CSV injection) in text cells."""
+    if isinstance(value, str) and value[:1] in {"=", "+", "-", "@", "\t", "\r"}:
+        return "'" + value
+    return "" if value is None else value
 
 
 def public_entry(entry: dict[str, Any], with_ip: bool = False) -> dict[str, Any]:

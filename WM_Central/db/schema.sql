@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 
 CREATE INDEX IF NOT EXISTS ix_audit_ws ON audit_log (ws_id, audit_id);
 CREATE INDEX IF NOT EXISTS ix_audit_action ON audit_log (action, audit_id);
+CREATE INDEX IF NOT EXISTS ix_audit_ts ON audit_log (ts);
 
 CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;

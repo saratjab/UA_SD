@@ -126,6 +126,8 @@ _TEXT: dict[str, Callable[[dict[str, Any], dict[str, Any]], str]] = {
     "ADMIN_UNAUTHORIZED": lambda e, d: f"Refused an admin request to {d.get('path', '?')}: {d.get('reason', 'unauthorised')}",
     "WEATHER_ALERT_RAISED": _weather_raised,
     "WEATHER_ALERT_CANCELLED": _weather_cancelled,
+    "AUDIT_EXPORT": lambda e, d: f"Audit log exported as {str(d.get('format', '?')).upper()} "
+                                 f"({d.get('rows', 0)} entries{', truncated' if d.get('truncated') else ''})",
     "API_UNAUTHORIZED": lambda e, d: f"Refused an API request to {d.get('path', '?')}: {d.get('reason', 'unauthorised')}",
 }
 

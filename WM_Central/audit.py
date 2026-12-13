@@ -4,9 +4,10 @@ import hashlib
 import json
 import logging
 import sqlite3
+import re
 import threading
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,34 @@ CENTRAL = Actor("CENTRAL", "WM_Central")
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+_DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SPACE_OFFSET = re.compile(r"(?<=\d) (\d{2}:?\d{2})$")
+
+
+def _format_ts(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def parse_query_time(value: str | None, *, end_of_day: bool = False) -> str | None:
+    if value is None or not value.strip():
+        return None
+    text = value.strip()
+    try:
+        if _DATE_ONLY.match(text):
+            day = datetime.fromisoformat(text).date()
+            moment = datetime.combine(day, time.max if end_of_day else time.min, tzinfo=timezone.utc)
+            if end_of_day:
+                moment = moment.replace(microsecond=999000)
+        else:
+            text = _SPACE_OFFSET.sub(r"+\1", text)
+            moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise ValueError(f"invalid date or time {value!r}: use YYYY-MM-DD or ISO 8601") from exc
+    return _format_ts(moment)
 
 
 def _canonical(row: dict[str, Any]) -> str:
@@ -122,9 +151,16 @@ class AuditLog:
     def query(self, *, limit: int = 100, after: int | None = None, ws_id: str | None = None,
               category: str | None = None, outcome: str | None = None, action: str | None = None,
               outcomes: tuple[str, ...] | None = None, before: int | None = None,
-              actor: str | None = None, text: str | None = None) -> list[dict[str, Any]]:
+              actor: str | None = None, text: str | None = None, since: str | None = None,
+              until: str | None = None) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), MAX_QUERY_LIMIT))
         where, params = [], []
+        if since:
+            where.append("ts >= ?")
+            params.append(since)
+        if until:
+            where.append("ts <= ?")
+            params.append(until)
         for column, value in (("ws_id", ws_id), ("category", category), ("outcome", outcome), ("action", action),
                               ("actor_id", actor)):
             if value:
@@ -172,6 +208,9 @@ class AuditLog:
             prev_hash = row["hash"]
             count += 1
         return {"ok": True, "entries": count, "first_bad_id": None, "head": prev_hash}
+
+    def actions(self) -> list[str]:
+        return [row["action"] for row in self._db._all("SELECT DISTINCT action FROM audit_log ORDER BY action")]
 
     def counts(self) -> dict[str, int]:
         rows = self._db._all("SELECT outcome, COUNT(*) AS n FROM audit_log GROUP BY outcome")

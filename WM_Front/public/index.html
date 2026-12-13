@@ -122,6 +122,8 @@
         <div class="grow"></div>
         <span id="integrity" class="faint small"></span>
         <button class="btn" id="verify" type="button">Verify integrity</button>
+        <button class="btn" id="export-csv" type="button" title="Download the entries that match the filters (up to 5000)">Export CSV</button>
+        <button class="btn" id="export-json" type="button" title="Download the entries that match the filters (up to 5000)">Export JSON</button>
       </div>
       <section class="card filters" aria-label="Log filters">
         <label class="field">Station <select id="f-station"><option value="">All stations</option></select></label>
@@ -135,6 +137,9 @@
           </select>
         </label>
         <label class="field">Operator <select id="f-actor"><option value="">Anyone</option></select></label>
+        <label class="field">Event type <select id="f-action"><option value="">All events</option></select></label>
+        <label class="field">From <input type="datetime-local" id="f-from"></label>
+        <label class="field">To <input type="datetime-local" id="f-to"></label>
         <label class="field grow">Search <input type="search" id="f-text" placeholder="e.g. leak, authenticated, OP_001"></label>
         <button class="btn ghost" id="f-clear" type="button">Clear filters</button>
       </section>
