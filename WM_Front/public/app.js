@@ -228,7 +228,7 @@
     if (!res || !res.ok) return;
     const sec = res.body || {};
     $('token-ttl').textContent = typeof sec.token_ttl_seconds === 'number'
-      ? `lifetime ${sec.token_ttl_seconds} s (applies to the next token; no restart)` : 'lifetime –';
+      ? `lifetime ${sec.token_ttl_seconds} s` : 'lifetime –';
     const reg = sec.registry || {};
     $('services-state').textContent = `API_Central ${sec.api_central?.running === false ? 'stopped' : 'running'} · `
       + `WM_Registry ${reg.configured === false ? 'not configured' : reg.running ? 'running' : 'stopped'}`;
@@ -456,8 +456,8 @@
 
   function tokenText(t) {
     if (!t || !t.state || t.state === 'NONE') return 'none issued';
+    if (t.state === 'EXPIRED') return `EXPIRED at ${clock(t.expires_at)}`;
     const ttl = typeof t.ttl_seconds === 'number' ? ` (lifetime ${t.ttl_seconds} s)` : '';
-    if (t.state === 'EXPIRED') return `EXPIRED at ${clock(t.expires_at)}${ttl} · the Monitor must get a new token to authenticate again`;
     return `valid · ${Math.round(t.seconds_left)} s left${ttl}`;
   }
 
@@ -555,10 +555,6 @@
         el('td', {}, last ? el('span', {}, el('span', { class: 'mono' }, last.station_id), ' ', statusChip(last.status),
           last.deny_reason ? el('span', { class: 'faint small' }, ` ${reasonText(last.deny_reason)}`) : null) : '–'));
     }), 5, 'No Field Operator has connected yet.');
-    const unused = field.length - seen.length;
-    $('operators-note').textContent = unused > 0
-      ? `${unused} more authorised operator ID(s) exist in Central's database but have never been used by a Field Operator.`
-      : '';
   }
 
   function logItem(e) {
@@ -634,10 +630,10 @@
         el('td', { title: r.observed_at || r.updated_at }, when(r.observed_at || r.updated_at),
           r.stale ? el('span', {}, ' ', chip('stale', 'warn')) : null)))
         : [el('tr', {}, el('td', { colspan: '5', class: 'empty' }, 'No reading yet: WM_W sends one per city every 4 s.'))]))));
-    box.replaceChildren(officeLine, intro,
+    // replaceChildren() would print a null child as the text "null", so drop the empty ones.
+    box.replaceChildren(...[officeLine, intro,
       alerts.length ? el('h4', {}, 'Active WM_W alerts') : null, alertTable,
-      el('h4', {}, 'Latest readings (OpenWeather, via WM_W)'), readingTable,
-      el('p', { class: 'faint small' }, 'A station in an alert location finishes any irrigation in progress normally, then stays out of service until WM_W cancels the alert.'));
+      el('h4', {}, 'Latest readings (OpenWeather, via WM_W)'), readingTable].filter(Boolean));
   }
 
   function route() {

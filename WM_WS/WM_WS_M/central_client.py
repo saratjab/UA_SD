@@ -21,10 +21,10 @@ PERMANENT_AUTH_FAILURES = frozenset({"not_registered", "bad_proof", "invalid_ws_
 
 AUTH_FAILURE_TEXT = {
     "not_registered": "WM_Central denied: station not registered in WM_Registry",
-    "token_expired": "WM_Central denied: the WM_Registry token has expired; press \"Get new token\" (menu option 5)",
-    "no_token": "WM_Central denied: no WM_Registry token; press \"Get new token\" (menu option 5)",
+    "token_expired": "WM_Central denied: the WM_Registry token has expired; press \"Get new token\"",
+    "no_token": "WM_Central denied: no WM_Registry token; press \"Get new token\"",
     "bad_proof": "WM_Central denied: wrong token",
-    "keys_revoked": "WM_Central denied: the encryption keys were restored; press \"Log in to WM_Central\" again (menu option 3)",
+    "keys_revoked": "WM_Central denied: the encryption keys were restored; press \"Log in to WM_Central\" again",
     "too_many_attempts": "WM_Central denied: too many failed attempts, station locked for a few minutes",
 }
 

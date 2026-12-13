@@ -26,7 +26,6 @@
     <div>
       <div class="muted small-caps">WaterManagement · Station access</div>
       <h2 class="register-title">Station <span class="mono" id="register-ws"></span></h2>
-      <p class="muted register-lead" id="auth-lead">Register this station in WM_Registry, or log in to WM_Central if it is already registered.</p>
     </div>
     <div class="segmented auth-tabs" role="tablist" aria-label="Register or log in">
       <button type="button" role="tab" id="tab-register" aria-pressed="true" aria-controls="register-pane">Register</button>
@@ -52,14 +51,13 @@
     </div>
 
     <div id="login-pane" class="stack" role="tabpanel" aria-labelledby="tab-login" hidden>
-      <p class="muted small no-margin" id="login-lead">Log in authenticates the station with WM_Central over the TLS socket (challenge-response with the credential from WM_Registry) and receives the station's encryption key.</p>
+      <p class="muted small no-margin" id="login-lead" hidden></p>
       <dl class="kv" id="login-kv"></dl>
       <div class="error-text" id="login-error"></div>
       <button class="btn primary block" type="button" id="login-submit">Log in to WM_Central</button>
       <button class="btn block" type="button" id="login-token" hidden>Get new token from WM_Registry</button>
     </div>
 
-    <dl class="kv register-meta" id="register-meta"></dl>
   </div>
 </section>
 

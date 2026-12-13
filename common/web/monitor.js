@@ -41,24 +41,19 @@
     $("#register-done").hidden = !registered;
     $("#register-done-location").textContent = registered && reg.location ? " at " + reg.location : "";
     if (!registered) renderRegister(s, reg);
-    else kv($("#register-meta"), [
-      ["WM_Registry", reg.registry_url || "not configured", "mono"],
-      ["WM_Central", s.central_address, "mono"],
-      ["Engine", s.engine.connected ? "connected" : "waiting for WM_WS_E on port " + s.engine_port],
-    ]);
 
     const token = reg.token || {};
     const needsToken = registered && (token.state === "EXPIRED" || token.state === "NONE" || !token.state);
     $("#login-submit").disabled = !registered;
     $("#login-token").hidden = !needsToken;
     $("#login-token").disabled = !reg.registry_url;
+    $("#login-lead").hidden = registered;
     $("#login-lead").textContent = registered
-      ? "Log in authenticates the station with WM_Central over the TLS socket (challenge-response with the credential from WM_Registry) and receives the station's encryption key."
+      ? ""
       : "Register this station first: WM_Central rejects stations that are not registered in WM_Registry.";
     kv($("#login-kv"), registered ? [
       ["Station ID", s.ws_id, "mono"],
       ["Location", s.location || "—"],
-      ["WM_Central", s.central_address, "mono"],
       ["Auth token", tokenText(token), "mono token-left"],
     ] : []);
     lastToken = registered ? token : null;
@@ -77,12 +72,6 @@
       : "Given by the WaterManagement administrator (REGISTRY_ENROLLMENT_TOKEN).";
     $("#register-submit").disabled = !reg.registry_url;
     if (!reg.registry_url) $("#register-error").textContent = "WM_Registry is not configured: start the Monitor with --registry-url (or REGISTRY_URL).";
-    kv($("#register-meta"), [
-      ["Station ID", wsId + " (from the start command)", "mono"],
-      ["WM_Registry", reg.registry_url || "not configured", "mono"],
-      ["WM_Central", s.central_address, "mono"],
-      ["Engine", s.engine.connected ? "connected" : "waiting for WM_WS_E on port " + s.engine_port],
-    ]);
   }
 
   $("#register-form").addEventListener("submit", async (event) => {
@@ -190,9 +179,6 @@
       ["Registered at", reg.registered_at ? new Date(reg.registered_at).toLocaleString() : "—"],
       ["WM_Registry", reg.registry_url || "not configured", "mono"],
       ["Auth token", tokenText(reg.token), "mono token-left"],
-      ["Token renewal", reg.auto_renew_token ? "automatic reconnects ask WM_Registry for a new token" : "manual only (Get new token)"],
-      ["WM_Registry status", reg.registry && reg.registry.reachable === false ? "not responding" : "responding"],
-      ["Credential file", reg.credential_file || "—", "mono"],
     ]);
     lastToken = reg.token || null;
     if (!locationEdited) $("#location-input").value = s.location || "";
@@ -202,7 +188,7 @@
   function tokenText(token) {
     if (!token || token.state === "NONE" || !token.expires_at) return "none (press Get new token)";
     const left = Math.max(0, (Date.parse(token.expires_at) - Date.now()) / 1000);
-    if (left <= 0) return "EXPIRED at " + WM.time(token.expires_at) + " (TTL " + token.ttl_seconds + " s)";
+    if (left <= 0) return "EXPIRED at " + WM.time(token.expires_at);
     return "valid " + Math.ceil(left) + " s more (TTL " + token.ttl_seconds + " s, until " + WM.time(token.expires_at) + ")";
   }
   setInterval(() => {   
