@@ -71,6 +71,12 @@ def new_auth_token() -> str:
     return secrets.token_urlsafe(CREDENTIAL_BYTES)
 
 
+def token_fingerprint(token: str | None) -> str:
+    if not token:
+        return "none"
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:6]
+
+
 def new_salt() -> bytes:
     return secrets.token_bytes(SALT_BYTES)
 

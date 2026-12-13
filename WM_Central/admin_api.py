@@ -18,7 +18,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from common.event_panel import events_payload
 from common.event_panel import feed
 
-from .audit import ADMIN, SECURITY, Actor
+from .audit import ADMIN, SECURITY, Actor, parse_query_time
 from .database import CENTRAL_OPERATOR_ID
 from .models import IrrigationStatus, StationStatus
 
@@ -278,6 +278,24 @@ def _handler_type(owner: CentralAdminServer) -> type[BaseHTTPRequestHandler]:
                 LOGGER.warning("Admin response write failed for client %s", self.client_address[0])
             self.close_connection = True
 
+        def _reply_raw(self, status: HTTPStatus, data: bytes, content_type: str,
+                       headers: dict[str, str] | None = None) -> None:
+            self._last_status = int(status)
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except OSError:
+                LOGGER.warning("Admin response write failed for client %s", self.client_address[0])
+            self.close_connection = True
+
         def log_message(self, _format: str, *_args: Any) -> None:
             LOGGER.info(
                 "Central admin HTTP method=%s status=%s client=%s",
@@ -399,9 +417,12 @@ def _audit_rows(owner: CentralAdminServer, query: dict[str, str]) -> dict[str, A
         after = int(query["after"]) if "after" in query else None
     except ValueError as exc:
         raise ValueError("limit and after must be whole numbers") from exc
+    since = parse_query_time(query.get("from"))
+    until = parse_query_time(query.get("to"), end_of_day=True)
     log = owner._service.db.audit
     return {"entries": log.query(limit=limit, after=after, ws_id=query.get("ws_id"), category=query.get("category"),
-                                 outcome=query.get("outcome"), action=query.get("action")),
+                                 outcome=query.get("outcome"), action=query.get("action"),
+                                 since=since, until=until),
             "counts": log.counts()}
 
 

@@ -4,11 +4,6 @@ __pycache__/
 venv/
 .pytest_cache/
 .DS_Store
-.env.railway
-/secrets/
-*.pem
-*.crt
-*.cer
 *.db
 *.db-wal
 *.db-shm
@@ -20,7 +15,4 @@ venv/
 *.sqlite3-wal
 *.sqlite3-shm
 .claude/settings.local.json
-secrets.zip
-*.key
-.env
 wm_ws_state/

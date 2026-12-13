@@ -1,247 +1,215 @@
 # WaterManagement
 
-WaterManagement is a distributed irrigation simulator for the Distributed Systems practical (course 2026/27). It manages watering stations (WS), accepts irrigation requests from field operators (FO), and tracks station health and irrigation telemetry.
+WaterManagement is a distributed irrigation system for the Distributed Systems practical (course 2026/27). Field operators request irrigation on remote watering stations; a central server authorizes each request, the station waters and reports its progress, and the result returns to the operator. Stations must register and log in before they are accepted, their traffic is encrypted, every security event is audited, a public dashboard shows the system live, and a weather office stops irrigation in cities with frost or rain.
 
-## System overview
+## Overview
 
-The application has three components:
+| Component | Role |
+|---|---|
+| **WM_Central** | The central server. Authorizes irrigation against the station and operator state, controls the stations (start, stop, block, activate), keeps the state in SQLite, issues each station's encryption key, keeps the audit log and applies weather holds. |
+| **WM_Registry** | Registers watering stations over HTTPS (REST) and issues their credential and short-lived authentication token. Runs inside Central's process. |
+| **API_Central** | Central's REST API (`/api/v1`): stations, irrigations, operators, audit events and weather. Runs inside Central's process. |
+| **WM_Front** | Node.js web dashboard, Central's only web interface. Anyone can view it; an administrator signs in to control the stations. |
+| **WM_WS_M (Monitor)** | One per station. Registers the station, logs in to Central, checks its Engine's health every second and reports faults. Its web console opens on a **Register / Log in** screen. |
+| **WM_WS_E (Engine)** | One per station. Simulates the valve and flow meter, runs the irrigation, and publishes progress and the final result. |
+| **WM_FO (Field Operator)** | Lists the available stations, sends irrigation requests by duration or target volume (one at a time or from a request file) and shows their results. |
+| **WM_W (weather office)** | Checks a list of cities on OpenWeather and raises or cancels weather alerts through API_Central. |
 
-- **WM_Central** keeps the SQLite station/operator state, authorizes irrigation, handles station control, and monitors station connections. It communicates with station monitors over TCP and exchanges request, command, and event messages through Kafka.
-- **WM_WS_M (Monitor)** registers its station with Central, supervises its Engine over TCP, and reports health and status changes.
-- **WM_WS_E (Engine)** simulates the valve and flow meter, processes authorized irrigation, and publishes progress and completion events through Kafka. Its SQLite state file is persisted in a Docker volume so in-flight work can be recovered after a restart.
-- **WM_FO (Field Operator)** lists available stations, submits duration or volume requests, and displays their results. An Engine can also use its local menu to start/stop irrigation and simulate or clear a fault.
+Station status, as shown everywhere: **Available** (green), **Watering** (blinking green), **Out of Service** (orange: blocked by an administrator or held by a weather alert), **Leak / fault** (red), **Disconnected** (grey).
 
-Kafka is the event bus for operator requests and irrigation lifecycle events. TCP connects Central to station monitors and each monitor to its Engine. SQLite stores Central's registry and state, plus Engine recovery state.
+## Architecture
 
-## Requirements
+```
+Monitor ──HTTPS (own CA)───────────────────▶ WM_Registry ┐
+Monitor ──TLS socket, challenge-response───▶ WM_Central  │  one process,
+Monitor ──TCP, health check every 1 s──────▶ Engine      │  one SQLite file
+Engine  ◀─Kafka, AES-256-GCM key per station──▶ WM_Central │
+FO      ◀─Kafka──────────────────────────────▶ WM_Central │
+WM_W    ──HTTPS + weather token────────────▶ API_Central ┘
+Browser ──HTTPS──▶ WM_Front ──HTTPS + read token──▶ API_Central
+```
 
-- Docker Engine or Docker Desktop with the Docker Compose v2 plugin
-- Git
+**Communication**
+- **Kafka** carries the asynchronous traffic on four topics: `wm.activation.requests` (FO → Central), `wm.ws.commands` (Central → Engine), `wm.ws.events` (Engine → Central) and `wm.operator.events` (Central → FO). Messages for one station are keyed by its ID, and those for one operator by the operator ID, so each keeps its order. Consumers acknowledge only after processing, and request IDs make a redelivered message harmless.
+- **Sockets** use the frame `<STX><DATA><ETX><LRC>` (DATA is JSON, LRC is the XOR of its bytes) between the Monitor and Central and between the Monitor and its Engine.
+- **REST over HTTPS** connects the Monitors to WM_Registry, and WM_W and the Front to API_Central.
 
-No Python installation or IDE is needed to run the application instances. The application image is built from the repository's `Dockerfile` and includes the pinned runtime dependency range from `requirements.txt`.
+**Security**
+- **Own PKI:** `scripts/gen_certs.sh` creates a CA and a server certificate. Clients trust only that CA and check the host name.
+- **Registration and log in:** a station registers in WM_Registry with an enrollment token and receives a credential (Central stores only a PBKDF2 verifier). To log in, the Monitor answers Central's single-use nonce with an HMAC proof over its short-lived token, so the token never travels. Unregistered stations and expired tokens are refused. Five failures in five minutes lock the station ID for five minutes.
+- **Encryption:** the Monitor–Central socket uses TLS. Central–Engine Kafka messages are sealed with AES-256-GCM using a key unique to each station, issued at log in and revocable from Central ("restore keys").
+- **Least-privilege tokens:** `CENTRAL_ADMIN_TOKEN` (everything), `API_READ_TOKEN` (read only, held by the Front's server) and `WEATHER_API_TOKEN` (weather endpoints only, held by WM_W).
+- **Audit log:** who, what, from where (IP) and when, for every security and operational event. It is append-only and hash-chained, and can be verified from the Front.
+- **No restart needed** to change the TLS certificate and key, the OpenWeather key, or the token lifetime (`config/security.json`).
 
-## Run the complete system locally with Docker
+**Data**
+- Central's SQLite database holds operators, stations, credentials, keys, irrigations with their final measurements, faults, weather alerts, the Kafka outbox and the audit log. Live connectivity and per-second telemetry are kept in memory.
+- Each Engine keeps a small SQLite file, so an irrigation interrupted by a restart is closed and reported.
 
-This starts Kafka, topic initialization, Central, two stations (each with a Monitor and Engine), and an optional FO. All containers join the `watermanagement-local` network.
+**Weather hold.** When a city is below 0 °C or has rain, drizzle, thunderstorm or snow, WM_W raises an alert. Stations located in that city finish any irrigation in progress normally, then show Out of Service and refuse new requests until the alert is cancelled. A weather hold never lifts a block set by an administrator.
 
-From the repository root:
+**Project structure**
+
+```text
+WM_Central/       Central: TLS station server, Kafka service, SQLite schema, admin API, API_Central, audit log
+WM_Registry/      Station registration REST API over HTTPS
+WM_Front/         Node.js dashboard
+WM_W/             Weather office
+WM_FO/            Field Operator
+WM_WS/WM_WS_M/    Station Monitor
+WM_WS/WM_WS_E/    Station Engine
+common/           Socket protocol, security, Kafka contract and transport, web consoles
+config/           security.json (token lifetime), wm_w_cities.txt (WM_W's cities)
+scripts/          gen_certs.sh (certificates), diagnose_railway.py (connection checks)
+secrets/          Certificates and keys (gitignored, never committed)
+docker-compose*.yml, Dockerfile
+```
+
+## How to run it
+
+### Requirements
+
+- Docker with the Docker Compose v2 plugin, and Git.
+- For WM_W or any component run outside Docker: Python 3.12 with `pip install -r requirements.txt` (the commands below use a `.venv`), and Node.js 24 for the Front.
+- An OpenWeather API key for WM_W, in `secrets/openweather.key` (one line) or `OPENWEATHER_API_KEY`.
+
+### One-time setup
+
+From the repository root, create the certificates and choose the secrets:
 
 ```bash
-docker compose -f docker-compose.local.yml up -d --build
+scripts/gen_certs.sh
+```
+
+```bash
+export REGISTRY_ENROLLMENT_TOKEN="$(openssl rand -hex 24)"
+export CENTRAL_ADMIN_TOKEN="$(openssl rand -hex 24)"
+export API_READ_TOKEN="$(openssl rand -hex 24)"
+export WEATHER_API_TOKEN="$(openssl rand -hex 24)"
+export CENTRAL_ADMIN_PORT=8001
+```
+
+The three API tokens must all be different. Keep `secrets/` and these values private.
+
+### Run the whole system locally
+
+Start Kafka, Central (with WM_Registry and API_Central), two stations (`WS_001`, `WS_002`, each a Monitor and an Engine) and the Front:
+
+```bash
+docker compose -f docker-compose.local.yml --profile front up -d --build
+```
+
+```bash
 docker compose -f docker-compose.local.yml ps
-docker compose -f docker-compose.local.yml logs -f central ws1-monitor ws1-engine
 ```
 
-The local compose file seeds development operators (`OP_001`–`OP_003`) into the persistent Central SQLite database. Default stations are `WS_001` and `WS_002`; their Engine state is stored in named Docker volumes. To change IDs, locations, or ports, set the corresponding `WS1_*` / `WS2_*` variables before starting Compose. Kafka is published on `localhost:9092`, Central's station socket on `localhost:5000`, and its local admin API on `localhost:8001`.
+| Service | Address |
+|---|---|
+| Front (dashboard) | http://localhost:8088, **Sign in** with `CENTRAL_ADMIN_TOKEN` |
+| WS_001 Monitor / Engine consoles | http://localhost:7101 / http://localhost:7102 |
+| WS_002 Monitor / Engine consoles | http://localhost:7103 / http://localhost:7104 |
+| API_Central and admin API | http://localhost:8001 (`/api/v1`, `/v1`) |
+| WM_Registry | https://localhost:8443 |
+| Central station socket (TLS) | localhost:5000 |
+| Kafka | localhost:9092 |
 
-Start an interactive FO in a terminal:
+**Register and log in each station.** Open its Monitor console, press **Register** (location and enrollment token), then **Log in**. The console then shows the station panel: **Get new token**, **Update location**, **Re-authenticate with Central**, **Log out**, **Unregister station**. A station that restarts stays registered but waits for **Log in**. For unattended runs set `WS_AUTO_REGISTER=true` (with `REGISTRY_ENROLLMENT_TOKEN` and the station location) and `WS_AUTO_LOGIN=true`.
+
+**Start a Field Operator** in its own terminal. The seeded operator IDs are `OP_001` to `OP_003`; each FO must use its own ID:
 
 ```bash
-docker compose --profile operator -f docker-compose.local.yml run --rm -it --service-ports fo
+docker compose -f docker-compose.local.yml --profile operator run --rm -it --service-ports fo
 ```
-
-The default operator is `OP_001`. To use a different seeded operator, prefix the command with `FO_OPERATOR_ID=OP_002` (or `OP_003`). The FO lists available stations; enter a station ID and a positive duration in seconds. Type `q` to exit.
-
-The menu does not wait for an irrigation to finish: each request is followed by its own thread, so the same FO can start irrigations on other stations while earlier ones are still running. Progress and final summaries of all its requests are printed as they arrive. An FO only shows events for its own operator ID; replies addressed to other FOs or to CENTRAL are consumed from the shared `wm.operator.events` topic and silently dropped. Request files (`--request-file`) remain sequential, as the assignment requires: each request is sent after the previous one concludes plus 4 seconds. The same file can be run from the FO web console ("Run requests from a file"). In both places, lines that cannot be read are skipped and reported with their line number, and the remaining lines are still sent.
-
-Several FOs can run and send requests at the same time, but **each FO must use its own operator ID**. If two operators request the same station at once, Central authorizes exactly one; the other receives `ACTIVATION_DENIED WS_BUSY`. An operator ID belongs to one FO process at a time: the FO's Kafka consumer group is named after the ID so that a restarted FO can still show the results of requests it sent before the restart, and two processes sharing one ID would split that group and one of them would miss its replies.
-
-### Web consoles
-
-Every component serves an interactive web console backed by a small REST API, and every console is a **live stream**: each component pushes its events and state to the browser the moment they change (Server-Sent Events on `GET /stream`, `GET /v1/stream` for Central), so you can follow one irrigation from the FO that requested it, through Central, to the station and back without refreshing. If the connection drops, the page reconnects and resumes after the last event it received.
-
-| Component | URL (local stack) | What you can do |
-|---|---|---|
-| WM_Central | http://localhost:8001/panel | Sign in with the admin token, then run the whole control menu (1 status, 2/3 start one/all eligible, 4/5 block one/all, 6/7 activate one/all, 8/9 stop one/all). Watch every station, the live irrigations with their progress (elapsed, volume, flow) and the recent history. Number keys 1–9 open the matching menu item. |
-| WS_001 Monitor / Engine | http://localhost:7101 / http://localhost:7102 | Monitor (read-only): Engine health-check heartbeat, faults reported to Central, Central registration. Engine: valve state and current irrigation, simulate/clear failure, stop, and manual start from the station (recorded as LOCAL, "Started at the station"). Both show the Engine ⇄ Monitor ⇄ Central chain; when the Monitor loses Central the Engine page shows that irrigation is halted until Central is back. |
-| WS_002 Monitor / Engine | http://localhost:7103 / http://localhost:7104 | Same as WS_001. |
-| FO | http://localhost:7201 | See the available stations and request irrigations by duration or target volume. Requests are sent immediately and never block: start several stations, then follow each one (authorized → watering → finished, or denied/rejected) with live progress relayed by Central. A JSONL request file (`{"ws_id": "WS_001", "duration_seconds": 5}` per line) can also be uploaded: its requests run one at a time with a 4 s pause, and each line's outcome is shown. |
-
-REST endpoints (JSON):
-
-- Central (bearer token): `GET /v1/stream` (live stream), `GET /v1/overview`, `GET /v1/stations`, `GET /v1/irrigations?scope=all|live|recent&limit=N`, `GET /v1/events?after=N`, `POST /v1/control` (`action` start/block/activate/stop, `station_id` an ID or `all`, `Idempotency-Key` header; Central starts irrigations as `CENTRAL` only, never on behalf of a Field Operator).
-- FO: `GET /stream`, `GET /api/status`, `GET /api/stations`, `GET /api/irrigations`, `POST /api/irrigations` (`ws_id` plus `duration_seconds` or `target_volume_liters`; answers `202` at once), `GET /events`.
-- Engine: `GET /stream`, `GET /api/status`, `POST /api/irrigation/start`, `POST /api/irrigation/stop`, `POST /api/failure` (`{"active": true|false}`), `GET /events`.
-- Monitor: `GET /stream`, `GET /api/status`, `GET /events`.
-
-No component calls another component's API: everything a page shows about other components reaches its own process over Kafka or the station sockets.
-
-All consoles are published on `127.0.0.1` only. The FO, Engine and Monitor consoles have no login, so their POST endpoints only accept `application/json` from the same origin. Central's console is part of its admin API, which the local stack leaves off and ships without a default secret. Enable it by choosing your own token when starting the stack:
 
 ```bash
-CENTRAL_ADMIN_PORT=8001 CENTRAL_ADMIN_TOKEN=<choose-a-token> docker compose -f docker-compose.local.yml up -d --build
+FO_OPERATOR_ID=OP_002 FO_PANEL_PORT=7202 docker compose -f docker-compose.local.yml --profile operator run --rm -it --service-ports fo
 ```
 
-To run a second FO next to the first, give it its own operator ID and panel port:
+The FO menu lists the available stations and asks for a station and a duration; its web console is at http://localhost:7201 (7202 for the second). A request file with one JSON request per line, for example `{"ws_id": "WS_001", "duration_seconds": 5}`, can be run with `--request-file` or uploaded on the console: requests run one at a time with a 4-second pause.
+
+**Start the weather office** (WM_W) from the host:
 
 ```bash
-FO_OPERATOR_ID=OP_002 FO_PANEL_PORT=7202 docker compose --profile operator -f docker-compose.local.yml run --rm -it --service-ports fo
+.venv/bin/python -m WM_W.WM_W --api-central-url http://127.0.0.1:8001 --cities-file config/wm_w_cities.txt --panel-port 7300
 ```
 
-Outside Docker, enable a console with `--panel-port <port>` (and `--panel-host`, default `127.0.0.1`) on `WM_FO`, `WM_WS_E` or `WM_WS_M`. An FO started with a console and no interactive terminal keeps running for its web console. Central's console is part of its admin API: on Railway, open `https://<CENTRAL_DOMAIN>/panel` and enter `CENTRAL_ADMIN_TOKEN` (see "Open Central's web console" below).
+Its console is at http://localhost:7300. Cities can be added, changed or removed from its menu, its console, or by editing `config/wm_w_cities.txt` while it runs. OpenWeather's free plan allows 60 calls per minute, so keep the list to about four cities.
 
-The Engine menu can be opened with:
+**Station and Central menus.** Attach to an Engine to use its menu, and detach with `Ctrl+P` then `Ctrl+Q`:
 
 ```bash
 docker attach watermanagement-local-ws1-engine-1
 ```
 
-Use `m` to request manual irrigation, `s` to stop it, `f` to simulate an Engine fault, `c` to clear the fault, and `q` to quit the Engine. Detach while leaving the Engine running with `Ctrl+P`, then `Ctrl+Q`.
-
-Stop the local stack and preserve its SQLite data with:
+Engine keys: `m` manual start, `s` stop, `f` simulate a fault, `c` clear it, `k` change the key at the Engine only (mismatch test), `h` help, `q` quit. Central's administration menu is available as a client of its admin API:
 
 ```bash
-docker compose -f docker-compose.local.yml down
+.venv/bin/python -m WM_Central.admin_client --url http://127.0.0.1:8001
 ```
 
-`down -v` removes Central and Engine state volumes as well as Kafka data.
-
-## Run Dockerized FO and WS instances against Railway
-
-This layout keeps WM_Central, its SQLite database, and Kafka in Railway and runs every FO and WS container on local PCs. Do not start a second local Central for this setup. Each FO container and each WS container is created by Docker Compose; the WS consists of separate Monitor and Engine containers.
-
-### Open Central's web console
-
-Central is not started on any PC: it runs on Railway and you use it only from the browser, at `https://<CENTRAL_DOMAIN>/panel`. To get that address once:
-
-1. In Railway, open the project and the **Central** service.
-2. **Variables**: make sure `CENTRAL_ADMIN_TOKEN` is set to a long secret of your choice. That value is the token you type on the sign-in page. Railway sets `PORT` itself; Central serves its console and API on `CENTRAL_ADMIN_PORT` if you set one, otherwise on `PORT`.
-3. **Settings → Networking → Public Networking → Generate Domain**. If Railway asks for a port, give that admin port (`CENTRAL_ADMIN_PORT`, or `PORT` when it is not set), not Central's socket port 5000, which stays on its TCP proxy for the Monitors. Railway shows the generated domain; that is `<CENTRAL_DOMAIN>`.
-4. Deploy the latest code (push the branch Railway deploys from), then open `https://<that-domain>/panel` and sign in with the token.
-
-The page works from any PC with a browser. Railway terminates HTTPS in front of Central, and Central refuses plain HTTP there (`CENTRAL_ADMIN_REQUIRE_HTTPS`, on by default).
-
-### One-time setup on each PC
-
-1. Clone the repository and check out the deployment branch that contains the corrected Compose entry points:
-
-   ```bash
-   git clone https://github.com/saratjab/UA_SD.git
-   cd UA_SD
-   ```
-
-2. Place the deployment-provided `.env.railway` in the repository root and the Kafka CA certificate at `secrets/railway-kafka-ca.pem`. Set `KAFKA_CA_CERT_PATH` in `.env.railway` to the certificate's actual absolute path on that PC. The env file must contain the Railway Central host/port, Kafka host/port, Kafka SASL credentials, and CA path used by the Compose files.
-
-3. Build the application image once on each PC:
-
-   ```bash
-   docker build -t watermanagement-app:local .
-   ```
-
-Keep `.env.railway`, Kafka credentials, and the CA certificate private; do not commit them.
-
-### Start a Field Operator
-
-Use an operator ID that exists and is active in the deployed Central database. `OP_003` was verified in the deployment runbook; IDs vary by Central database.
+**Stop** the system, keeping its data (`down -v` also deletes the databases and Kafka data):
 
 ```bash
-docker compose \
-  --profile operator \
-  --env-file .env.railway \
-  -f docker-compose.local.yml \
-  -f docker-compose.railway.yml \
-  run --rm --no-deps -it \
-  -p 127.0.0.1:7201:7100 \
-  --entrypoint python fo -m WM_FO.WM_FO \
-  --kafka-host <KAFKA_TCP_PROXY_HOST> \
-  --kafka-port <KAFKA_TCP_PROXY_PORT> \
-  --operator-id OP_003 \
-  --panel-host 0.0.0.0 --panel-port 7100
+docker compose -f docker-compose.local.yml --profile front down
 ```
 
-Its web console is then at http://localhost:7201 (use another host port for a second FO).
+### Deploy with Central in the cloud
 
-Replace the Kafka host and port with the external bootstrap endpoint from the deployment env file. At the prompt, choose an available station and enter an irrigation duration. Type `q` to stop the FO; Compose removes its one-off container.
+In the real deployment Central, Kafka and the Front run on a cloud platform (Railway), and the stations, Field Operators and the weather office run as Docker containers on any machine that can reach them.
 
-### Start a Watering Station
+**Cloud services.**
+1. **Kafka** with SASL_SSL authentication.
+2. **Central**, built from the repository's `Dockerfile`, with a persistent volume for SQLite. WM_Registry and API_Central run inside it, because they share its database. Variables, besides the Kafka connection and `CENTRAL_ADMIN_TOKEN`:
 
-Run each station in its own terminal. Use an authorized, unique station ID. No operator ID is needed: any Field Operator uses their own WM_FO app, and manual starts from the station menu are recorded as the station itself (LOCAL).
+   | Variable | Value |
+   |---|---|
+   | `CENTRAL_TLS_CERT_PEM`, `CENTRAL_TLS_KEY_PEM` | contents of `secrets/pki/server.crt` and `server.key` |
+   | `REGISTRY_PORT` | for example `8443` |
+   | `REGISTRY_ENROLLMENT_TOKEN`, `API_READ_TOKEN`, `WEATHER_API_TOKEN` | the secrets chosen above |
+
+   Expose the station socket (5000) and `REGISTRY_PORT` through TCP proxies, and generate an HTTPS domain for the admin port; that domain is `<CENTRAL_DOMAIN>`. Create the certificate with the proxy host names in it: `scripts/gen_certs.sh <socket-proxy-host> <registry-proxy-host>`.
+3. **Front**, a second service with root directory `WM_Front`, variables `API_CENTRAL_URL=https://<CENTRAL_DOMAIN>` and `API_READ_TOKEN`, and its own HTTPS domain. That domain is the public dashboard.
+
+**Client machines.** Clone the repository, build the image, and put the connection settings (Kafka endpoint, SASL credentials and CA, Central host and port, `REGISTRY_URL`, `REGISTRY_ENROLLMENT_TOKEN`, `WM_CA_CERT_PATH`, `API_CENTRAL_URL`, `WEATHER_API_TOKEN`) in a private `.env.railway` file:
 
 ```bash
-export WS_ID=WS_004
-export WS_LOCATION="West Garden"
-
-docker compose \
-  --project-name wm-ws-ws-004 \
-  --env-file .env.railway \
-  -f docker-compose.station.yml \
-  up -d --no-build monitor engine
+docker build -t watermanagement-app:local .
 ```
 
-The station Compose file starts both the Monitor and Engine. It connects the Monitor to Railway Central over TCP and the Engine to Railway Kafka using SASL_SSL and the mounted CA certificate. The Engine state volume persists across `stop` and `up` operations. Their web consoles are at http://localhost:7101 (Monitor) and http://localhost:7102 (Engine); for a second station on the same PC, export distinct `MONITOR_PANEL_PORT` and `ENGINE_PANEL_PORT` values.
-
-Check and follow the instance:
+Start a watering station (Monitor and Engine), then register and log in from its Monitor console at http://localhost:7101. Use a separate project name, and different `MONITOR_PANEL_PORT` / `ENGINE_PANEL_PORT` values, for each additional station on the same machine:
 
 ```bash
-docker compose --project-name wm-ws-ws-004 --env-file .env.railway -f docker-compose.station.yml ps
-docker compose --project-name wm-ws-ws-004 --env-file .env.railway -f docker-compose.station.yml logs -f --tail=100
+WS_ID=WS_001 WS_LOCATION="North Garden" docker compose --project-name wm-ws-ws-001 --env-file .env.railway -f docker-compose.station.yml up -d --no-build monitor engine
 ```
 
-Both services should remain `Up`. Logs should show station registration, Engine connection/health checks, and `HEALTH_OK` reports. For another station, choose a new `WS_ID`, set its location, and use a distinct Compose project name (for example `wm-ws-ws-005`). Export the three variables again in each new terminal before using the station Compose file.
-
-### Stop and administer instances
-
-Stop a station while retaining its Engine state, then start it again with the same project name and IDs:
+Start a Field Operator (console at http://localhost:7201):
 
 ```bash
-docker compose --project-name wm-ws-ws-004 --env-file .env.railway -f docker-compose.station.yml stop
-docker compose --project-name wm-ws-ws-004 --env-file .env.railway -f docker-compose.station.yml up -d --no-build monitor engine
+docker compose --profile operator --env-file .env.railway -f docker-compose.local.yml -f docker-compose.railway.yml run --rm --no-deps -it -p 127.0.0.1:7201:7100 --entrypoint python fo -m WM_FO.WM_FO --kafka-host <KAFKA_HOST> --kafka-port <KAFKA_PORT> --operator-id OP_001 --panel-host 0.0.0.0 --panel-port 7100
 ```
 
-Open the Engine menu with `docker attach wm-ws-ws-004-engine-1`. Detach with `Ctrl+P`, then `Ctrl+Q`. Exit an FO by typing `q`.
-
-The Central admin menu is a local client and does not start another Central server:
+Start the weather office (console at http://localhost:7301; attach to its menu with `docker attach wm-weather`):
 
 ```bash
-python3 -m WM_Central.admin_client --url https://<CENTRAL_ADMIN_HOST>
+docker compose --env-file .env.railway -f docker-compose.weather.yml up -d --no-build
 ```
 
-It prompts for the admin token. The menu can display station status, start/stop irrigation, and block or activate stations. Keep the token private.
+Check that every connection works:
 
-## Functional checks
-
-With a WS and FO running, submit a short duration request (for example, five seconds). A successful flow is submitted → authorized → started → telemetry/progress → completed, after which Central reports the station as available. The simulated default flow rate is 6 L/min.
-
-The Engine menu also supports these checks:
-
-- `m`, then `s`: manual irrigation followed by a manual stop; completion should report `MANUAL_STOP`.
-- `f`: simulate an Engine fault; the Monitor reports it and Central marks the station as leaking/unavailable.
-- `c`: clear the fault; healthy monitoring resumes and the station becomes available again.
-- Central admin choices `4` and `6`: block and reactivate one station, respectively.
-
-Use a known station and active operator. A unique local ID is not automatically authorized by Central.
-
-## Resilience: what happens when a component crashes
-
-| Crash | Detection | What each module shows |
-|---|---|---|
-| WM_WS_M (Monitor) | Central: socket closed, or no `WS_HEARTBEAT` life message for `MONITOR_HEARTBEAT_TIMEOUT` (5 s) → `MONITOR_SILENT` | Central: WS **Disconnected** (grey), running watering ended. Engine: state **Faulty**, no watering accepted, not even manually. |
-| WM_WS_E (Engine) | Monitor: no `HEALTH_OK` within the health timeout | Central: WS **Leak/faulty** (red), FO told. On restart the Engine sends the final summary of what it had watered. |
-| WM_FO | — | The watering continues; when the same operator ID starts again it receives the result. |
-| WM_Central | Monitor: no `HEARTBEAT_ACK` (≤ 2 s). FO: no `CENTRAL_HEARTBEAT` on Kafka for 6 s | Monitor, Engine and FO all show **"Unable to connect to WM_Central"**. Running waterings finish; no new watering is accepted. Every outage stays in the logs and in the "WM_Central outages" cards (`CENTRAL_CONNECTION_LOST` → `CENTRAL_RECONNECTED` with its duration). After the restart, the FO asks Central (`IRRIGATION_STATUS_REQUEST`) about every request still open and shows its final result. |
-
-Central's and the FO's Kafka consumers use static group membership, so a restarted process takes its partitions back immediately and processes the events that were produced while it was down.
-
-## Configuration and implementation entry points
-
-| Component | Python module | Main configuration |
-|---|---|---|
-| Central | `WM_Central.WM_Central` | TCP socket, Kafka, SQLite path, optional admin API |
-| Field Operator | `WM_FO.WM_FO` | Kafka endpoint, registered operator ID, optional request file or one-off request |
-| Station Monitor | `WM_WS.WM_WS_M.WM_WS_M` | Station ID/location, Central endpoint, Engine listener and health-check timing |
-| Station Engine | `WM_WS.WM_WS_E.WM_WS_E` | Kafka endpoint, Monitor endpoint, station state path |
-
-`docker-compose.local.yml` defines the local broker, Central, two local stations, and the FO profile. `docker-compose.station.yml` is the standalone Railway-connected WS deployment. `docker-compose.railway.yml` overlays Railway networking/security settings onto the local services for an FO container. `docker-compose.kafka.yml` provides a standalone local Kafka broker and topic initializer.
-
-## Repository layout
-
-```text
-WM_Central/       Central state, TCP server, Kafka service, SQLite schema and admin API
-WM_FO/            Field Operator CLI and Kafka request/result handling
-WM_WS/WM_WS_M/    Station Monitor and Central/Engine TCP coordination
-WM_WS/WM_WS_E/    Station Engine, simulated irrigation, telemetry and recovery state
-common/           Shared socket protocol and Kafka contracts/transport
-docker-compose*.yml, Dockerfile   Container build and deployment configurations
-examples/         Example automated irrigation request data
-tests/            Unit and integration tests
+```bash
+.venv/bin/python scripts/diagnose_railway.py --env-file .env.railway --auth-probe
 ```
+
+### Run a component without Docker
+
+Every component can also run directly from the virtual environment. Use `--help` for its options; `--panel-port` enables its web console.
+
+| Component | Command |
+|---|---|
+| Central (with WM_Registry and API_Central) | `python -m WM_Central.WM_Central` |
+| WM_Registry on its own | `python -m WM_Registry.WM_Registry` |
+| Monitor | `python -m WM_WS.WM_WS_M.WM_WS_M` |
+| Engine | `python -m WM_WS.WM_WS_E.WM_WS_E` |
+| Field Operator | `python -m WM_FO.WM_FO` |
+| Weather office | `python -m WM_W.WM_W` |
+| Front | `API_CENTRAL_URL=... API_READ_TOKEN=... PORT=8088 node WM_Front/server.js` |

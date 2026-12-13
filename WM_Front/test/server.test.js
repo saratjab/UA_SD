@@ -52,6 +52,15 @@ before(async () => {
         else if (auth === 'Bearer read-secret') payload = { scope: 'read' };
         else status = 401;
       }
+      if (req.url.startsWith('/api/v1/events/export') || req.url.startsWith('/api/v1/stations/CSV')) {
+        const csv = 'audit_id,ts,action\n1,2026-12-13T10:00:00.000Z,AUTH_FAILED\n';
+        const disposition = req.url.includes('evil') ? 'attachment; filename="../../etc/passwd"'
+          : 'attachment; filename="audit_20261213T100000Z.csv"';
+        res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': disposition,
+          'X-WM-Truncated': '1', 'Content-Length': Buffer.byteLength(csv) });
+        res.end(csv);
+        return;
+      }
       const body = JSON.stringify(payload);
       res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
       res.end(body);
@@ -213,4 +222,31 @@ test('configuration is validated', () => {
   const config = loadConfig({ API_CENTRAL_URL: 'https://central.example.com/', API_READ_TOKEN: 't', PORT: '9000' });
   assert.equal(config.apiUrl, 'https://central.example.com');
   assert.equal(config.port, 9000);
+});
+
+test('audit export passes CSV through with a safe download name', async () => {
+  upstreamRequests = [];
+  const res = await get(`${frontUrl}/api/v1/events/export?format=csv&action=AUTH_FAILED&from=2026-12-13`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers['content-type'], /^text\/csv/);
+  assert.equal(res.headers['content-disposition'], 'attachment; filename="audit_20261213T100000Z.csv"');
+  assert.equal(res.headers['x-wm-truncated'], '1');
+  assert.match(res.body, /AUTH_FAILED/);
+  assert.equal(upstreamRequests[0].headers.authorization, 'Bearer read-secret');
+  assert.equal(upstreamRequests[0].url, '/api/v1/events/export?format=csv&action=AUTH_FAILED&from=2026-12-13');
+
+  const evil = await get(`${frontUrl}/api/v1/events/export?format=csv&q=evil`);
+  assert.equal(evil.status, 200);
+  assert.equal(evil.headers['content-disposition'], undefined, 'an unexpected file name is not passed on');
+
+  const { cookie } = await signIn();
+  upstreamRequests = [];
+  await get(`${frontUrl}/api/v1/events/export?format=json`, { headers: { Cookie: cookie } });
+  assert.equal(upstreamRequests[0].headers.authorization, `Bearer ${ADMIN}`, 'an admin session exports with IPs');
+});
+
+test('other routes still refuse a non-JSON answer from Central', async () => {
+  const res = await get(`${frontUrl}/api/v1/stations/CSV_1`);
+  assert.equal(res.status, 502);
+  assert.equal(res.headers['content-disposition'], undefined);
 });

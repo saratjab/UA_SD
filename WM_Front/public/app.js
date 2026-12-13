@@ -228,7 +228,7 @@
     if (!res || !res.ok) return;
     const sec = res.body || {};
     $('token-ttl').textContent = typeof sec.token_ttl_seconds === 'number'
-      ? `lifetime ${sec.token_ttl_seconds} s (applies to the next token; no restart)` : 'lifetime –';
+      ? `lifetime ${sec.token_ttl_seconds} s` : 'lifetime –';
     const reg = sec.registry || {};
     $('services-state').textContent = `API_Central ${sec.api_central?.running === false ? 'stopped' : 'running'} · `
       + `WM_Registry ${reg.configured === false ? 'not configured' : reg.running ? 'running' : 'stopped'}`;
@@ -456,8 +456,8 @@
 
   function tokenText(t) {
     if (!t || !t.state || t.state === 'NONE') return 'none issued';
+    if (t.state === 'EXPIRED') return `EXPIRED at ${clock(t.expires_at)}`;
     const ttl = typeof t.ttl_seconds === 'number' ? ` (lifetime ${t.ttl_seconds} s)` : '';
-    if (t.state === 'EXPIRED') return `EXPIRED at ${clock(t.expires_at)}${ttl} · the Monitor must get a new token to authenticate again`;
     return `valid · ${Math.round(t.seconds_left)} s left${ttl}`;
   }
 
@@ -555,10 +555,6 @@
         el('td', {}, last ? el('span', {}, el('span', { class: 'mono' }, last.station_id), ' ', statusChip(last.status),
           last.deny_reason ? el('span', { class: 'faint small' }, ` ${reasonText(last.deny_reason)}`) : null) : '–'));
     }), 5, 'No Field Operator has connected yet.');
-    const unused = field.length - seen.length;
-    $('operators-note').textContent = unused > 0
-      ? `${unused} more authorised operator ID(s) exist in Central's database but have never been used by a Field Operator.`
-      : '';
   }
 
   function logItem(e) {
@@ -634,10 +630,9 @@
         el('td', { title: r.observed_at || r.updated_at }, when(r.observed_at || r.updated_at),
           r.stale ? el('span', {}, ' ', chip('stale', 'warn')) : null)))
         : [el('tr', {}, el('td', { colspan: '5', class: 'empty' }, 'No reading yet: WM_W sends one per city every 4 s.'))]))));
-    box.replaceChildren(officeLine, intro,
+    box.replaceChildren(...[officeLine, intro,
       alerts.length ? el('h4', {}, 'Active WM_W alerts') : null, alertTable,
-      el('h4', {}, 'Latest readings (OpenWeather, via WM_W)'), readingTable,
-      el('p', { class: 'faint small' }, 'A station in an alert location finishes any irrigation in progress normally, then stays out of service until WM_W cancels the alert.'));
+      el('h4', {}, 'Latest readings (OpenWeather, via WM_W)'), readingTable].filter(Boolean));
   }
 
   function route() {
@@ -652,8 +647,22 @@
     if (outcome === 'problems') params.set('problems', '1');
     else if (outcome) params.set('outcome', outcome);
     if ($('f-actor').value) params.set('actor', $('f-actor').value);
+    if ($('f-action').value) params.set('action', $('f-action').value);
+    if ($('f-from').value) params.set('from', localToUtc($('f-from').value, false));
+    if ($('f-to').value) params.set('to', localToUtc($('f-to').value, true));
     if ($('f-text').value.trim()) params.set('q', $('f-text').value.trim());
     return params;
+  }
+  function localToUtc(value, endOfMinute) {
+    const moment = new Date(value);
+    if (Number.isNaN(moment.getTime())) return '';
+    return new Date(moment.getTime() + (endOfMinute ? 59999 : 0)).toISOString();
+  }
+  function utcToLocal(value) {
+    const moment = new Date(value || '');
+    if (!value || Number.isNaN(moment.getTime())) return '';
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${moment.getFullYear()}-${pad(moment.getMonth() + 1)}-${pad(moment.getDate())}T${pad(moment.getHours())}:${pad(moment.getMinutes())}`;
   }
   function eventsQuery(params, extra = {}) {
     const q = new URLSearchParams(params);
@@ -672,6 +681,9 @@
     ensure($('f-category'), params.get('category'));
     $('f-outcome').value = params.get('problems') ? 'problems' : (params.get('outcome') || '');
     ensure($('f-actor'), params.get('actor'));
+    ensure($('f-action'), params.get('action'));
+    $('f-from').value = utcToLocal(params.get('from'));
+    $('f-to').value = utcToLocal(params.get('to'));
     $('f-text').value = params.get('q') || '';
   }
   function onFilterChange() {
@@ -680,14 +692,16 @@
     state.logs = { entries: [], older: false, key: '' };
     refresh();
   }
-  for (const id of ['f-station', 'f-category', 'f-outcome', 'f-actor']) $(id).addEventListener('change', onFilterChange);
+  for (const id of ['f-station', 'f-category', 'f-outcome', 'f-actor', 'f-action', 'f-from', 'f-to']) {
+    $(id).addEventListener('change', onFilterChange);
+  }
   let typing = null;
   $('f-text').addEventListener('input', () => {
     clearTimeout(typing);
     typing = setTimeout(onFilterChange, 350);
   });
   $('f-clear').addEventListener('click', () => {
-    for (const id of ['f-station', 'f-category', 'f-outcome', 'f-actor']) $(id).value = '';
+    for (const id of ['f-station', 'f-category', 'f-outcome', 'f-actor', 'f-action', 'f-from', 'f-to']) $(id).value = '';
     $('f-text').value = '';
     onFilterChange();
   });
@@ -731,6 +745,44 @@
     out.className = `small ${res.ok && res.body.ok ? 'ok-text' : 'bad-text'}`;
   });
 
+  async function exportLogs(format) {
+    const q = new URLSearchParams(logFilters());
+    if (q.get('problems')) q.delete('problems');
+    else if (!q.get('outcome')) q.set('all', '1');
+    q.set('format', format);
+    const out = $('integrity');
+    out.className = 'small faint';
+    out.textContent = `Preparing ${format.toUpperCase()} export…`;
+    let response;
+    try {
+      response = await fetch(`/api/v1/events/export?${q}`, { cache: 'no-store', credentials: 'same-origin' });
+    } catch {
+      response = null;
+    }
+    if (!response || !response.ok) {
+      let detail = 'Central unreachable';
+      try { detail = (await response.json()).error || detail; } catch { }
+      out.className = 'small bad-text';
+      out.textContent = `Export failed: ${detail}.`;
+      return;
+    }
+    const disposition = response.headers.get('Content-Disposition') || '';
+    const name = (disposition.match(/filename="([^"]+)"/) || [])[1] || `audit.${format}`;
+    const url = URL.createObjectURL(await response.blob());
+    const link = el('a', { href: url, download: name });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    const truncated = response.headers.get('X-WM-Truncated') === '1';
+    out.className = `small ${truncated ? 'bad-text' : 'ok-text'}`;
+    out.textContent = truncated
+      ? `Downloaded ${name}: only the first 5000 matching entries; narrow the dates to get the rest.`
+      : `Downloaded ${name}.`;
+  }
+  $('export-csv').addEventListener('click', () => exportLogs('csv'));
+  $('export-json').addEventListener('click', () => exportLogs('json'));
+
   function showView(view) {
     for (const section of document.querySelectorAll('[data-view]')) section.hidden = section.dataset.view !== view;
     for (const link of document.querySelectorAll('[data-nav]')) link.classList.toggle('active', link.dataset.nav === view);
@@ -761,6 +813,7 @@
     setOptions($('f-station'), res.body.stations || [], 'All stations');
     setOptions($('f-category'), res.body.categories || [], 'All categories');
     setOptions($('f-actor'), res.body.operators || [], 'Anyone');
+    setOptions($('f-action'), res.body.actions || [], 'All events');
     setOptions($('history-station'), res.body.stations || [], 'All');
     const { view, params } = route();
     if (view === 'logs') applyFiltersFromHash(params);

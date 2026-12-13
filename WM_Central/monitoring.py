@@ -408,7 +408,7 @@ def _restore_keys_from_menu(state: StateManager, logger: logging.Logger, read: C
     feed().record("LOCAL", f"WM_WS_M {ws_id}", "KEYS_RESTORED", ws_id=ws_id,
                   detail=f"key v{revoked} revoked from the Central menu; station offline until it authenticates again")
     logger.warning("Keys of station %s restored: key v%d revoked, station offline until its Monitor "
-                   "authenticates again (Monitor menu option 3)", ws_id, revoked)
+                   "authenticates again (\"Log in to WM_Central\" / \"Re-authenticate with Central\" in its console)", ws_id, revoked)
     return True
 
 
@@ -427,7 +427,7 @@ def _restore_all_keys_from_menu(state: StateManager, logger: logging.Logger, rea
         logger.warning("Keys of station %s restored: key v%d revoked", ws_id, revoked)
     if restored:
         logger.warning("Keys of %d station(s) restored; each Monitor must authenticate again "
-                       "(Monitor menu option 3 or its web page)", restored)
+                       "(\"Log in to WM_Central\" / \"Re-authenticate with Central\" in each Monitor console)", restored)
     else:
         logger.warning("No station has an active encryption key")
     return True

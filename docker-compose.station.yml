@@ -38,6 +38,7 @@ services:
       WM_CA_LOCATION: /run/secrets/wm-pki/ca.crt
       REGISTRY_ENROLLMENT_TOKEN: "${REGISTRY_ENROLLMENT_TOKEN:?Set REGISTRY_ENROLLMENT_TOKEN in .env.railway}"
       WS_AUTO_REGISTER: "${WS_AUTO_REGISTER:-false}"
+      WS_AUTO_LOGIN: "${WS_AUTO_LOGIN:-false}"
       WS_AUTO_RENEW_TOKEN: "${WS_AUTO_RENEW_TOKEN:-true}"
     volumes:
       - type: bind

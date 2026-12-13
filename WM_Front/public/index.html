@@ -56,7 +56,6 @@
     <section class="view" data-view="stations" aria-labelledby="h-stations" hidden>
       <div class="view-head">
         <h2 id="h-stations">Watering stations</h2>
-        <span class="faint small">Only stations registered in WM_Registry are listed.</span>
         <div class="bulk-host admin-only" data-bulk-host></div>
       </div>
       <section class="card security-bar" aria-label="Security settings">
@@ -106,7 +105,6 @@
     <section class="view" data-view="operators" aria-labelledby="h-operators" hidden>
       <div class="view-head">
         <h2 id="h-operators">Field operators</h2>
-        <span class="faint small">Operators appear here once a Field Operator has used their ID.</span>
       </div>
       <section class="card">
         <div class="table-wrap">
@@ -115,7 +113,6 @@
             <tbody id="operators"></tbody>
           </table>
         </div>
-        <p class="faint small footnote" id="operators-note"></p>
       </section>
     </section>
 
@@ -125,6 +122,8 @@
         <div class="grow"></div>
         <span id="integrity" class="faint small"></span>
         <button class="btn" id="verify" type="button">Verify integrity</button>
+        <button class="btn" id="export-csv" type="button" title="Download the entries that match the filters (up to 5000)">Export CSV</button>
+        <button class="btn" id="export-json" type="button" title="Download the entries that match the filters (up to 5000)">Export JSON</button>
       </div>
       <section class="card filters" aria-label="Log filters">
         <label class="field">Station <select id="f-station"><option value="">All stations</option></select></label>
@@ -138,6 +137,9 @@
           </select>
         </label>
         <label class="field">Operator <select id="f-actor"><option value="">Anyone</option></select></label>
+        <label class="field">Event type <select id="f-action"><option value="">All events</option></select></label>
+        <label class="field">From <input type="datetime-local" id="f-from"></label>
+        <label class="field">To <input type="datetime-local" id="f-to"></label>
         <label class="field grow">Search <input type="search" id="f-text" placeholder="e.g. leak, authenticated, OP_001"></label>
         <button class="btn ghost" id="f-clear" type="button">Clear filters</button>
       </section>

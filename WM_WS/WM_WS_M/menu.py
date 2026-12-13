@@ -12,9 +12,10 @@ MENU = (
     "WM_WS_M registration menu:\n"
     "  1. Register with WM_Registry (or update location) - returns a short-lived token\n"
     "  2. Unregister from WM_Registry\n"
-    "  3. Authenticate with WM_Central now (uses the current token)\n"
+    "  3. Log in to WM_Central (authenticate over the TLS socket with the current token)\n"
     "  4. Show registration and token status\n"
     "  5. Get a new token from WM_Registry\n"
+    "  6. Log out from WM_Central\n"
     "  0. Close menu"
 )
 
@@ -38,6 +39,7 @@ def execute_choice(choice: str, monitor: Any, input_fn: Callable[[str], str] | N
         "3": monitor.authenticate_now,
         "4": lambda: _status_summary(monitor),
         "5": monitor.get_new_token,
+        "6": monitor.logout,
     }
     choice = choice.strip()
     if choice == "0":

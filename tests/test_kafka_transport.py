@@ -68,10 +68,10 @@ class RecordMessage:
 
 
 class LogConsumer:
-    """Serves offsets 0..n-1 in order and honours seek(), like a real partition."""
     def __init__(self, size: int) -> None:
         self.size, self.next_offset = size, 0
         self.committed_offsets: list[int] = []
+        self.commit_modes: list[bool] = []
     def subscribe(self, _topics) -> None: pass
     def assignment(self): return []
     def poll(self, _timeout):
@@ -81,7 +81,9 @@ class LogConsumer:
         self.next_offset += 1
         return message
     def seek(self, partition) -> None: self.next_offset = partition.offset
-    def commit(self, *, message, asynchronous) -> None: self.committed_offsets.append(message.offset())
+    def commit(self, *, message, asynchronous) -> None:
+        self.committed_offsets.append(message.offset())
+        self.commit_modes.append(asynchronous)
     def close(self) -> None: pass
 
 
@@ -125,6 +127,25 @@ class KafkaWorkerRetryTests(unittest.TestCase):
                 worker.poll_once(0)
         self.assertEqual(consumer.committed_offsets, [0, 1])
         self.assertTrue(any("skipped" in line for line in logs.output))
+
+
+class KafkaWorkerCommitModeTests(unittest.TestCase):
+    def test_commits_are_synchronous_by_default(self) -> None:
+        consumer = LogConsumer(2)
+        worker = KafkaWorker("unused", "group", ["wm.ws.events"], lambda _v: True, consumer)
+        worker.poll_once(0); worker.poll_once(0)
+        self.assertEqual(consumer.commit_modes, [False, False])
+
+    def test_asynchronous_commits_keep_order_and_poison_skip_stays_synchronous(self) -> None:
+        consumer = LogConsumer(3)
+        worker = KafkaWorker("unused", "group", ["wm.ws.events"], lambda v: v != b"record-1", consumer,
+                             commit_asynchronously=True)
+        worker._backoff = lambda _attempt: None
+        with self.assertLogs("common.kafka_transport", level="ERROR"):
+            for _ in range(KafkaWorker.MAX_HANDLER_ATTEMPTS + 3):
+                worker.poll_once(0)
+        self.assertEqual(consumer.committed_offsets, [0, 1, 2])
+        self.assertEqual(consumer.commit_modes, [True, False, True])
 
 
 class KafkaWorkerTests(unittest.TestCase):

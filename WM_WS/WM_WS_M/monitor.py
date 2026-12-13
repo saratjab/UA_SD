@@ -13,7 +13,7 @@ from typing import Any
 
 from common import protocol
 from common.event_panel import feed
-from common.security import clean_location
+from common.security import clean_location, token_fingerprint
 from .central_client import CentralClient, describe_auth_failure
 from .config import MonitorConfig
 from .registry_client import REGISTRY_NOT_RESPONDING, CredentialStore, RegistryClient, RegistryError
@@ -27,9 +27,8 @@ MAX_OUTAGE_HISTORY = 10
 UNABLE_TO_CONNECT = "Unable to connect to WM_Central."
 ENGINE_GRACE_SECONDS = 10.0   
 NOT_REGISTERED_HINT = ("WS is not registered in WM_Registry (or its credential was rejected); "
-                       "use the registration menu: 1 = register, 3 = authenticate")
-AWAITING_AUTH_HINT = ("WS registered in WM_Registry; authenticate with WM_Central (menu option 3) "
-                      "before the token expires")
+                       "press \"Register station\", then \"Log in to WM_Central\"")
+AWAITING_AUTH_HINT = "WS registered in WM_Registry; press \"Log in to WM_Central\""
 TOKEN_RENEW_MARGIN = 1.5
 REGISTRY_PROBE_INTERVAL = 5.0
 AUTO_REGISTER_RETRY = 10.0
@@ -56,7 +55,9 @@ class WateringStationMonitor:
         self.enrollment_token = enrollment_token
         self.auto_renew_token = bool(getattr(config, "auto_renew_token", True))
         self.auto_register = bool(getattr(config, "auto_register", False))
-        self._auto_auth = credential_store is None or credential_store.credential(config.ws_id) is not None
+        self.auto_login = bool(getattr(config, "auto_login", False))
+        self._auto_auth = credential_store is None or (
+            self.auto_login and credential_store.credential(config.ws_id) is not None)
         self._last_auto_register = float("-inf")
         self._registry_up: bool | None = None
         self._registry_checked_at: str | None = None
@@ -475,7 +476,8 @@ class WateringStationMonitor:
             return {"ok": False, "error": "WM_Registry returned no token"}
         self.credential_store.save_token(body)
         info = self.credential_store.token_info(ws_id)
-        LOGGER.info("New WM_Registry token for %s (%s): valid %s s, expires %s", ws_id, why,
+        LOGGER.info("New WM_Registry token #%s for %s (%s): valid %s s, expires %s",
+                    token_fingerprint(body.get("token")), ws_id, why,
                     _seconds(body.get("token_ttl_seconds")), body.get("token_expires_at"))
         feed().record("IN", "WM_Registry", "TOKEN_ISSUED", ws_id=ws_id,
                       detail=f"token valid {_seconds(body.get('token_ttl_seconds'))} s, "
@@ -486,7 +488,7 @@ class WateringStationMonitor:
         result = self._request_token("requested from the menu")
         if result.get("ok"):
             result["message"] = (f"Token valid for {_seconds(result['token'].get('ttl_seconds'))} s; "
-                                 "authenticate with WM_Central now (menu option 3)")
+                                 "press \"Log in to WM_Central\" now")
             LOGGER.info(result["message"])
         return result
 
@@ -557,6 +559,7 @@ class WateringStationMonitor:
             "token": (self.credential_store.token_info(self.config.ws_id) if self.credential_store is not None
                       else {"state": "NONE"}),
             "auto_authentication": self._auto_auth,
+            "logged_in": has_credential and self._auto_auth,
             "auto_renew_token": self.auto_renew_token,
             "waiting_for": self.waiting_for() if not self._central_up else None,
             "last_auth_failure_text": describe_auth_failure(failure),
@@ -607,8 +610,8 @@ class WateringStationMonitor:
             })
             if isinstance(body.get("token"), str):
                 self.credential_store.save_token(body)
-            LOGGER.info("WS %s registered in WM_Registry; credential saved to %s%s", ws_id,
-                        self.credential_store.path, token_note)
+            LOGGER.info("WS %s registered in WM_Registry; credential saved to %s%s (token #%s)", ws_id,
+                        self.credential_store.path, token_note, token_fingerprint(body.get("token")))
             feed().record("IN", "WM_Registry", "REGISTERED", ws_id=ws_id,
                           detail=f"credential saved, location {clean}{token_note}")
         else:
@@ -625,8 +628,8 @@ class WateringStationMonitor:
             return {"ok": True, "registered": True, "location": clean, "authenticated": True, "token": token}
         self._auto_auth = False
         self._hinted_unregistered = False
-        message = (f"Registered. Token valid for {_seconds(token.get('ttl_seconds'))} s: authenticate with "
-                   "WM_Central now (menu option 3)")
+        message = (f"Registered. Token valid for {_seconds(token.get('ttl_seconds'))} s: press "
+                   "\"Log in to WM_Central\" now")
         LOGGER.info(message)
         return {"ok": True, "registered": True, "location": clean, "authenticated": False, "token": token,
                 "message": message}
@@ -676,6 +679,19 @@ class WateringStationMonitor:
             LOGGER.error("Authentication with WM_Central failed: %s", error)
         return {"ok": connected, "authenticated": connected, "reason": None if connected else failure,
                 "error": error}
+
+    def logout(self) -> dict[str, Any]:
+        with self._central_lock:
+            self._auto_auth = False
+            self.central_client.close()
+            self.central_client.station_key = None
+            self._engine_key_version = None
+            self._hinted_unregistered = False
+        LOGGER.warning("WS %s logged out from WM_Central; log in again to resume service", self.config.ws_id)
+        feed().record("LOCAL", "WM_Central", "LOGGED_OUT", ws_id=self.config.ws_id,
+                      detail="station logged out; WM_Central sees it offline until it logs in again")
+        self._ensure_central_registration()
+        return {"ok": True, "logged_in": False, "message": "Logged out from WM_Central"}
 
     def _note_central_link(self, connected: bool, lost_reason: str | None) -> None:
         now_monotonic = time.monotonic()

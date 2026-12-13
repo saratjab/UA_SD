@@ -74,7 +74,8 @@ def main(argv: list[str] | None = None) -> int:
                                  _text(request, "location")),
                              ("POST", "/api/registry/unregister"): lambda _request: monitor.registry_unregister(),
                              ("POST", "/api/registry/token"): lambda _request: monitor.get_new_token(),
-                             ("POST", "/api/central/authenticate"): lambda _request: monitor.authenticate_now()},
+                             ("POST", "/api/central/authenticate"): lambda _request: monitor.authenticate_now(),
+                             ("POST", "/api/central/logout"): lambda _request: monitor.logout()},
                             monitor.status)
     start_menu(monitor)
     try:

@@ -29,10 +29,20 @@ TOKEN_FIELDS = ("token", "token_issued_at", "token_expires_at", "token_expires_e
 
 
 class CredentialStore:
+
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
+        self._data: dict[str, Any] | None = None
 
     def load(self) -> dict[str, Any] | None:
+        if self._data is not None:
+            return dict(self._data)
+        data = self._read_file()
+        if data is not None:
+            self._data = dict(data)
+        return data
+
+    def _read_file(self) -> dict[str, Any] | None:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -82,6 +92,7 @@ class CredentialStore:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(data, handle, indent=2)
             os.replace(tmp, self.path)
+            self._data = dict(data) if isinstance(data.get("credential"), str) else None
         except BaseException:
             try:
                 os.unlink(tmp)
@@ -90,6 +101,7 @@ class CredentialStore:
             raise
 
     def delete(self) -> bool:
+        self._data = None
         try:
             self.path.unlink()
             return True

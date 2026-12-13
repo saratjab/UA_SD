@@ -194,6 +194,93 @@ class ApiCentralTests(DatabaseTestCase):
         self.assertEqual(after["entries"], [])
         self.assertEqual(self.call("GET", "/api/v1/events?limit=x")[0], 400)
 
+    def raw(self, path: str, token: str = READ_TOKEN) -> tuple[int, dict, bytes]:
+        request = Request(self.base_url + path, headers={"Authorization": f"Bearer {token}"})
+        try:
+            with urlopen(request, timeout=3) as response:
+                return response.status, dict(response.headers), response.read()
+        except HTTPError as exc:
+            return exc.code, dict(exc.headers), exc.read()
+
+    def audit_at(self, ts: str, action: str, outcome: str = "FAILURE", ws_id: str | None = "WS_001") -> None:
+        with mock.patch("WM_Central.audit._now", return_value=ts):
+            self.state.audit("AUTH", action, outcome, ws_id=ws_id)
+
+    def test_events_filter_by_time_range(self) -> None:
+        self.audit_at("2026-12-12T23:59:00.000Z", "AUTH_FAILED")
+        self.audit_at("2026-12-13T10:00:00.000Z", "AUTH_FAILED")
+        self.audit_at("2026-12-13T23:59:59.000Z", "AUTH_LOCKOUT", "ALERT")
+        self.audit_at("2026-12-14T00:00:01.000Z", "AUTH_FAILED")
+        _, body = self.call("GET", "/api/v1/events?all=1&from=2026-12-13&to=2026-12-13")
+        self.assertEqual([e["ts"] for e in body["entries"]],
+                         ["2026-12-13T23:59:59.000Z", "2026-12-13T10:00:00.000Z"], "a date-only 'to' covers the day")
+        _, body = self.call("GET", "/api/v1/events?all=1&from=2026-12-13T11:00:00%2B01:00&to=2026-12-13T10:00:00Z")
+        self.assertEqual([e["ts"] for e in body["entries"]], ["2026-12-13T10:00:00.000Z"])
+        self.assertEqual(self.call("GET", "/api/v1/events?from=yesterday")[0], 400)
+        self.assertEqual(self.call("GET", "/api/v1/events?from=2026-12-14&to=2026-12-13")[0], 400)
+
+    def test_events_filter_by_exact_action(self) -> None:
+        self.audit_at("2026-12-13T10:00:00.000Z", "AUTH_FAILED")
+        self.audit_at("2026-12-13T10:01:00.000Z", "AUTH_LOCKOUT", "ALERT")
+        self.audit_at("2026-12-13T10:02:00.000Z", "AUTH_SUCCEEDED", "SUCCESS")
+        _, body = self.call("GET", "/api/v1/events?action=AUTH_LOCKOUT")
+        self.assertEqual([e["action"] for e in body["entries"]], ["AUTH_LOCKOUT"])
+        _, body = self.call("GET", "/api/v1/events?action=AUTH_SUCCEEDED")
+        self.assertEqual([e["action"] for e in body["entries"]], ["AUTH_SUCCEEDED"],
+                         "an explicit action is not hidden by the problems-only default")
+        self.assertEqual(self.call("GET", "/api/v1/events?action=auth%20failed")[0], 400)
+        _, meta = self.call("GET", "/api/v1/meta")
+        self.assertTrue({"AUTH_FAILED", "AUTH_LOCKOUT", "AUTH_SUCCEEDED"} <= set(meta["actions"]))
+
+    def test_export_csv_and_json(self) -> None:
+        self.audit_at("2026-12-13T10:00:00.000Z", "AUTH_FAILED")
+        self.audit_at("2026-12-13T10:01:00.000Z", "AUTH_LOCKOUT", "ALERT")
+        self.audit_at("2026-12-14T09:00:00.000Z", "AUTH_FAILED")
+        status, headers, data = self.raw("/api/v1/events/export?format=csv&all=1&from=2026-12-13&to=2026-12-13")
+        self.assertEqual(status, 200, data)
+        self.assertTrue(headers["Content-Type"].startswith("text/csv"))
+        self.assertRegex(headers["Content-Disposition"], r'^attachment; filename="audit_\d{8}T\d{6}Z\.csv"$')
+        self.assertNotIn("X-WM-Truncated", headers)
+        lines = data.decode().splitlines()
+        self.assertEqual(lines[0], "audit_id,ts,category,action,outcome,actor_type,actor_id,ws_id,message,details")
+        self.assertEqual([line.split(",")[3] for line in lines[1:]], ["AUTH_FAILED", "AUTH_LOCKOUT"],
+                         "oldest first, only the selected day")
+        status, headers, data = self.raw("/api/v1/events/export?format=json&action=AUTH_LOCKOUT")
+        self.assertEqual(status, 200)
+        body = json.loads(data)
+        self.assertEqual((body["count"], body["truncated"]), (1, False))
+        self.assertEqual(body["filters"], {"action": "AUTH_LOCKOUT"})
+        self.assert_no_secrets(body)
+        export = self.audit_actions("AUDIT_EXPORT")
+        self.assertEqual([e["details"]["format"] for e in export], ["json", "csv"], "every export is audited")
+        self.assertEqual(self.raw("/api/v1/events/export?format=xml")[0], 400)
+
+    def test_admin_export_includes_ip_and_hash(self) -> None:
+        self.call("GET", "/api/v1/stations", token="wrong")
+        _, _, data = self.raw("/api/v1/events/export?format=csv&action=API_UNAUTHORIZED", token=ADMIN_TOKEN)
+        header, first = data.decode().splitlines()[:2]
+        self.assertIn("source_ip", header.split(","))
+        self.assertIn("hash", header.split(","))
+        self.assertIn("127.0.0.1", first)
+
+    def test_export_is_capped(self) -> None:
+        for minute in range(5):
+            self.audit_at(f"2026-12-13T10:0{minute}:00.000Z", "AUTH_FAILED")
+        with mock.patch("WM_Central.api_central.EXPORT_MAX_ROWS", 3):
+            status, headers, data = self.raw("/api/v1/events/export?format=json&action=AUTH_FAILED")
+        body = json.loads(data)
+        self.assertEqual((status, body["count"], body["truncated"]), (200, 3, True))
+        self.assertEqual(headers.get("X-WM-Truncated"), "1")
+        self.assertEqual(body["continue_after"], body["entries"][-1]["audit_id"])
+
+    def test_export_neutralises_spreadsheet_formulas(self) -> None:
+        from WM_Central.audit import Actor
+        self.state.audit("AUTH", "AUTH_FAILED", "FAILURE", actor=Actor("WS", "=HYPERLINK(1)"), ws_id="WS_001")
+        _, _, data = self.raw("/api/v1/events/export?format=csv&action=AUTH_FAILED")
+        text = data.decode()
+        self.assertIn(",'=HYPERLINK(1),", text)
+        self.assertNotIn(",=HYPERLINK", text)
+
     def test_summary(self) -> None:
         status, body = self.call("GET", "/api/v1/summary")
         self.assertEqual(status, 200)
