@@ -1,0 +1,21 @@
+{
+  "0": "WaterManagement",
+  "1": "EngineKafkaService",
+  "2": "StateManagerTests",
+  "11": "KafkaTopicInitTests",
+  "14": "Detailed Implementation Prompt — WM_WS_M",
+  "15": "kafka-railway-listeners.sh",
+  "17": "WateringStationEngine",
+  "19": "VerifyKafkaCertificate.java",
+  "21": "project_context_and_monitor_impl.md",
+  "27": "common/tests/__init__.py",
+  "30": "Task: Connect WM_Central and WM_FO Through Kafka",
+  "31": "CentralAdminApiTests",
+  "34": "FakeConsumer",
+  "35": "Task: Implement the Field Operator (WM_FO)",
+  "36": "prompts/README.md",
+  "41": "IrrigationController",
+  "46": "Task: Complete the Kafka Irrigation Lifecycle",
+  "50": "kafka-init-topics.sh",
+  "63": "setup-railway-local.sh"
+}
