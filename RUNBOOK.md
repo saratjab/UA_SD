@@ -9,7 +9,6 @@ Everything on the lab PCs runs in **Docker**. The PCs never run Kafka or Central
 
 Written 2026-12-05, rewritten for the two-PC layout 2026-12-10. The commands in §3–§6 are the ones the team already uses with Release 1 (station and FO commands), extended to Release 2 and the weather office.
 
-- Feature details: `RELEASE2_PROGRESS.md` (phases 1a–1c) and `RELEASE2_PHASE2_PROGRESS.md` (phase 2).
 - Docker and Compose details: `README.md`.
 
 ---
@@ -393,7 +392,7 @@ The CA is created **once** and is shared by every station. If it is regenerated,
 3. Check the SAN:
 
    ```bash
-   openssl x509 -in secrets/pki/server.crt -noout -ext subjectAltName
+   openssl x509 -in secrets/pki/server.crt -noout -text | grep -A1 "Subject Alternative Name"
    ```
 
 4. **If a proxy hostname changes later**, re-run the same command **without** `FORCE_CA=1`. It reuses the CA and makes only a new server certificate; update the two Railway variables, and the stations need nothing new.

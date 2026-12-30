@@ -22,7 +22,7 @@ Station status, as shown everywhere: **Available** (green), **Watering** (blinki
 ```
 Monitor ──HTTPS (own CA)───────────────────▶ WM_Registry ┐
 Monitor ──TLS socket, challenge-response───▶ WM_Central  │  one process,
-Monitor ──TCP, health check every 1 s──────▶ Engine      │  one SQLite file
+Monitor ◀─TCP, opened by the Engine────────── Engine      │  one SQLite file
 Engine  ◀─Kafka, AES-256-GCM key per station──▶ WM_Central │
 FO      ◀─Kafka──────────────────────────────▶ WM_Central │
 WM_W    ──HTTPS + weather token────────────▶ API_Central ┘
@@ -31,7 +31,7 @@ Browser ──HTTPS──▶ WM_Front ──HTTPS + read token──▶ API_Cent
 
 **Communication**
 - **Kafka** carries the asynchronous traffic on four topics: `wm.activation.requests` (FO → Central), `wm.ws.commands` (Central → Engine), `wm.ws.events` (Engine → Central) and `wm.operator.events` (Central → FO). Messages for one station are keyed by its ID, and those for one operator by the operator ID, so each keeps its order. Consumers acknowledge only after processing, and request IDs make a redelivered message harmless.
-- **Sockets** use the frame `<STX><DATA><ETX><LRC>` (DATA is JSON, LRC is the XOR of its bytes) between the Monitor and Central and between the Monitor and its Engine.
+- **Sockets** use the frame `<STX><DATA><ETX><LRC>` (DATA is JSON, LRC is the XOR of its bytes) between the Monitor and Central and between the Monitor and its Engine. The Engine opens the connection to its Monitor, which then sends it a health check every second.
 - **REST over HTTPS** connects the Monitors to WM_Registry, and WM_W and the Front to API_Central.
 
 **Security**
@@ -89,6 +89,8 @@ export WEATHER_API_TOKEN="$(openssl rand -hex 24)"
 export CENTRAL_ADMIN_PORT=8001
 ```
 
+On macOS, port 5000 may already be in use (AirPlay Receiver); if so, also run `export CENTRAL_PUBLISHED_PORT=5001`.
+
 The three API tokens must all be different. Keep `secrets/` and these values private.
 
 ### Run the whole system locally
@@ -113,9 +115,9 @@ docker compose -f docker-compose.local.yml ps
 | Central station socket (TLS) | localhost:5000 |
 | Kafka | localhost:9092 |
 
-**Register and log in each station.** Open its Monitor console, press **Register** (location and enrollment token), then **Log in**. The console then shows the station panel: **Get new token**, **Update location**, **Re-authenticate with Central**, **Log out**, **Unregister station**. A station that restarts stays registered but waits for **Log in**. For unattended runs set `WS_AUTO_REGISTER=true` (with `REGISTRY_ENROLLMENT_TOKEN` and the station location) and `WS_AUTO_LOGIN=true`.
+**Register and log in each station.** Open its Monitor console, press **Register** (location and enrollment token), then **Log in**. The console then shows the station panel: **Get new token**, **Update location**, **Re-authenticate with Central**, **Log out**, **Unregister station**. A station that restarts stays registered but waits for **Log in**. For unattended runs, `docker-compose.station.yml` accepts `WS_AUTO_REGISTER=true` (with `REGISTRY_ENROLLMENT_TOKEN` and the station location) and `WS_AUTO_LOGIN=true`; `docker-compose.local.yml` does not pass these variables.
 
-**Start a Field Operator** in its own terminal. The seeded operator IDs are `OP_001` to `OP_003`; each FO must use its own ID:
+**Start a Field Operator** in its own terminal. The seeded operator IDs are `OP_001` to `OP_010`; each FO must use its own ID:
 
 ```bash
 docker compose -f docker-compose.local.yml --profile operator run --rm -it --service-ports fo
@@ -213,3 +215,29 @@ Every component can also run directly from the virtual environment. Use `--help`
 | Field Operator | `python -m WM_FO.WM_FO` |
 | Weather office | `python -m WM_W.WM_W` |
 | Front | `API_CENTRAL_URL=... API_READ_TOKEN=... PORT=8088 node WM_Front/server.js` |
+
+## Tests
+
+pytest is not in `requirements.txt`, so install it in the virtual environment first:
+
+```bash
+python3.12 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt pytest
+```
+
+Or with [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt pytest
+```
+
+Some Monitor tests need a CA path in the environment:
+
+```bash
+WM_CA_LOCATION=secrets/pki/ca.crt .venv/bin/python -m pytest -q
+```
+
+The tests against a real Kafka broker are skipped unless `RUN_KAFKA_INTEGRATION=1` (needs `docker-compose.kafka.yml` running) or `RUN_KAFKA_SECURE_INTEGRATION=1` is set. The Front has its own tests, which need Node.js:
+
+```bash
+cd WM_Front && node --test
+```

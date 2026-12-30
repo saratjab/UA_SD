@@ -16,3 +16,13 @@ venv/
 *.sqlite3-shm
 .claude/settings.local.json
 wm_ws_state/
+*.env
+.env.*
+secrets/
+.env
+.env.*
+!.env.*.example
+*.key
+*.pem
+*.crt
+*.p12
